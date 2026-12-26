@@ -288,7 +288,7 @@ namespace AgUsage.Overlay
                     WindowStartUtc = nowUtc.AddDays(-5),
                     WindowEndUtc = nowUtc,
                     Mode = WeekMode.QuotaCycle,
-                    ScannedUtc = nowUtc.AddSeconds(-12),
+                    ScannedUtc = nowUtc.AddSeconds(-2),
                     TotalTokens = total,
                     TodayTokens = 4_820_000,
                     LastHourTokens = 640_000,
@@ -296,6 +296,44 @@ namespace AgUsage.Overlay
                     Requests = 513,
                     DatabasesFound = 18,
                     Models = models
+                },
+                Activity = new ActivityReport
+                {
+                    ScannedUtc = nowUtc,
+                    RunningCount = 1,
+                    Projects = new List<ProjectActivity>
+                    {
+                        new ProjectActivity
+                        {
+                            SessionId = "demo-active-01",
+                            ProjectName = "AGUsageOverlay",
+                            TaskTitle = "Monitor en tiempo real y progreso de tareas",
+                            CurrentAction = "Ejecutando pruebas unitarias y QA visual…",
+                            Client = "App",
+                            ModelDisplay = "Gemini Neon",
+                            Status = ProjectActivityStatus.Running,
+                            CompletedSteps = 4,
+                            TotalSteps = 6,
+                            StepCount = 19,
+                            SessionTokens = 285_000,
+                            LastActivityUtc = nowUtc.AddSeconds(-2),
+                        },
+                        new ProjectActivity
+                        {
+                            SessionId = "demo-recent-02",
+                            ProjectName = "Fachada_MTY_SSG",
+                            TaskTitle = "Cálculo de viento CFE y planos A3",
+                            CurrentAction = "Tarea completada (5/5)",
+                            Client = "CLI",
+                            ModelDisplay = "Gemini Helium",
+                            Status = ProjectActivityStatus.Recent,
+                            CompletedSteps = 5,
+                            TotalSteps = 5,
+                            StepCount = 11,
+                            SessionTokens = 112_000,
+                            LastActivityUtc = nowUtc.AddMinutes(-6),
+                        }
+                    }
                 }
             };
         }

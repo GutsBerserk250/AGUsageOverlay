@@ -7,16 +7,16 @@ using System.Threading.Tasks;
 namespace AgUsage.Core
 {
     /// <summary>
-    /// Orchestrates periodic quota fetches (via agy CLI) and reactive token history scans
-    /// (via FileSystemWatchers with 1.5s debounce + 30s safety timer).
-    /// All I/O runs off the UI thread; StateChanged is raised on a background thread.
+    /// Orchestrates periodic + reactive quota fetches (via agy CLI) and real-time local
+    /// token &amp; project activity monitoring (FileSystemWatchers with 350 ms debounce +
+    /// configurable 2 s fast-poll for WAL/brain files).
+    /// All I/O runs off the UI thread; single-flight guards prevent overlapping work or crashes.
     /// </summary>
     public sealed class UsageEngine : IDisposable
     {
-        private static readonly TimeSpan MinQuotaSpacing = TimeSpan.FromSeconds(15);
-        private static readonly TimeSpan OverlayShownThreshold = TimeSpan.FromSeconds(20);
-        private static readonly TimeSpan TokenDebounceDelay = TimeSpan.FromMilliseconds(1500);
-        private static readonly TimeSpan TokenSafetyInterval = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan MinQuotaSpacing = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan OverlayShownThreshold = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan TokenDebounceDelay = TimeSpan.FromMilliseconds(350);
 
         private readonly object _stateLock = new object();
         private readonly object _watcherLock = new object();
@@ -25,13 +25,14 @@ namespace AgUsage.Core
         private readonly string _homeDir;
         private readonly Func<CancellationToken, Task<QuotaSnapshot>> _quotaFetcher;
         private readonly TokenScanner _scanner;
+        private readonly ProjectActivityScanner _activityScanner;
 
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private FileSystemWatcher _parentWatcher;
 
         private Timer _quotaTimer;
-        private Timer _tokenSafetyTimer;
+        private Timer _realtimePollTimer;
         private Timer _tokenDebounceTimer;
 
         private int _quotaRunning;
@@ -39,10 +40,14 @@ namespace AgUsage.Core
         private int _tokenPending;
         private int _disposed;
         private bool _started;
+        private bool _hasCompletedFirstScan;
+        private long _lastObservedTotalTokens = -1;
+        private string _lastActivityFingerprint = "";
 
         private DateTime _lastQuotaAttemptUtc = DateTime.MinValue;
         private QuotaSnapshot _latestQuota = new QuotaSnapshot();
         private TokenReport _latestTokens = new TokenReport();
+        private ActivityReport _latestActivity = new ActivityReport();
         private UpdateInfo _latestUpdates = new UpdateInfo();
         private UsageState _current = new UsageState();
 
@@ -70,6 +75,7 @@ namespace AgUsage.Core
             _settings = CloneSettings(settings ?? new AppSettings());
             _homeDir = homeDirOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             _scanner = new TokenScanner(_homeDir);
+            _activityScanner = new ProjectActivityScanner(_homeDir, homeDirOverride != null ? "" : null);
 
             if (quotaFetcherOverride != null)
             {
@@ -98,27 +104,31 @@ namespace AgUsage.Core
             RebuildWatchers();
 
             int quotaMs = GetQuotaIntervalMs();
-            _quotaTimer = new Timer(_ => SafeTimerCallback(() => TriggerQuotaRefresh(false)), null, quotaMs, quotaMs);
-            _tokenSafetyTimer = new Timer(_ => SafeTimerCallback(TriggerTokenRescan), null, TokenSafetyInterval, TokenSafetyInterval);
-            _tokenDebounceTimer = new Timer(_ => SafeTimerCallback(TriggerTokenRescan), null, Timeout.Infinite, Timeout.Infinite);
+            int pollMs = GetRealtimePollIntervalMs();
 
-            // Kick off immediate initial refresh off the caller thread
-            TriggerTokenRescan();
-            TriggerQuotaRefresh(true);
+            _quotaTimer = new Timer(_ => SafeTimerCallback(() => TriggerQuotaRefresh(false)), null, quotaMs, quotaMs);
+            _realtimePollTimer = new Timer(_ => SafeTimerCallback(() => TriggerTokenAndActivityRescan(userInitiated: false)), null, pollMs, pollMs);
+            _tokenDebounceTimer = new Timer(_ => SafeTimerCallback(() => TriggerTokenAndActivityRescan(userInitiated: false)), null, Timeout.Infinite, Timeout.Infinite);
+
+            // Immediate initial refresh off the caller thread
+            TriggerTokenAndActivityRescan(userInitiated: true);
+            TriggerQuotaRefresh(force: true);
         }
 
         public void RefreshNow()
         {
             if (_disposed != 0)
                 return;
-            TriggerTokenRescan();
-            TriggerQuotaRefresh(true);
+            TriggerTokenAndActivityRescan(userInitiated: true);
+            TriggerQuotaRefresh(force: true);
         }
 
         public void NotifyOverlayShown()
         {
             if (_disposed != 0)
                 return;
+
+            TriggerTokenAndActivityRescan(userInitiated: false);
 
             DateTime lastFetch;
             lock (_stateLock)
@@ -129,7 +139,7 @@ namespace AgUsage.Core
             }
 
             if (DateTime.UtcNow - lastFetch > OverlayShownThreshold)
-                TriggerQuotaRefresh(false);
+                TriggerQuotaRefresh(force: false);
         }
 
         public void ApplySettings(AppSettings s)
@@ -138,6 +148,7 @@ namespace AgUsage.Core
                 return;
 
             bool intervalChanged;
+            bool pollChanged;
             bool rootsChanged;
             bool modeChanged;
             bool agyPathChanged;
@@ -148,6 +159,7 @@ namespace AgUsage.Core
                 var next = CloneSettings(s);
 
                 intervalChanged = old.QuotaRefreshSeconds != next.QuotaRefreshSeconds;
+                pollChanged = old.RealtimePollSeconds != next.RealtimePollSeconds;
                 rootsChanged = !ListEquals(old.ExtraHistoryRoots, next.ExtraHistoryRoots);
                 modeChanged = old.WeekMode != next.WeekMode;
                 agyPathChanged = !string.Equals(old.AgyPath ?? "", next.AgyPath ?? "", StringComparison.Ordinal);
@@ -161,14 +173,29 @@ namespace AgUsage.Core
                 try { _quotaTimer.Change(quotaMs, quotaMs); } catch { }
             }
 
+            if (pollChanged && _realtimePollTimer != null)
+            {
+                int pollMs = GetRealtimePollIntervalMs();
+                try { _realtimePollTimer.Change(pollMs, pollMs); } catch { }
+            }
+
             if (rootsChanged && _started)
                 RebuildWatchers();
 
             if (rootsChanged || modeChanged)
-                TriggerTokenRescan();
+                TriggerTokenAndActivityRescan(userInitiated: true);
 
             if (agyPathChanged)
-                TriggerQuotaRefresh(true);
+                TriggerQuotaRefresh(force: true);
+        }
+
+        public void SetUpdateInfo(UpdateInfo info)
+        {
+            if (_disposed != 0)
+                return;
+            lock (_stateLock)
+                _latestUpdates = info ?? new UpdateInfo();
+            PublishState();
         }
 
         public void Dispose()
@@ -179,7 +206,7 @@ namespace AgUsage.Core
             try { _cts.Cancel(); } catch { }
 
             DisposeTimer(ref _quotaTimer);
-            DisposeTimer(ref _tokenSafetyTimer);
+            DisposeTimer(ref _realtimePollTimer);
             DisposeTimer(ref _tokenDebounceTimer);
             ClearWatchers();
 
@@ -193,6 +220,16 @@ namespace AgUsage.Core
                 seconds = _settings.QuotaRefreshSeconds;
             if (seconds < 15) seconds = 15;
             if (seconds > 3600) seconds = 3600;
+            return seconds * 1000;
+        }
+
+        private int GetRealtimePollIntervalMs()
+        {
+            int seconds;
+            lock (_stateLock)
+                seconds = _settings.RealtimePollSeconds;
+            if (seconds < 1) seconds = 1;
+            if (seconds > 30) seconds = 30;
             return seconds * 1000;
         }
 
@@ -258,9 +295,8 @@ namespace AgUsage.Core
                         Interlocked.Exchange(ref _quotaRunning, 0);
                         PublishState();
 
-                        // If QuotaCycle reset time changed, recompute token window immediately
                         if (modeIsQuotaCycle && oldReset != newReset)
-                            TriggerTokenRescan();
+                            TriggerTokenAndActivityRescan(userInitiated: true);
                     }
                     else
                     {
@@ -272,7 +308,7 @@ namespace AgUsage.Core
             });
         }
 
-        private void TriggerTokenRescan()
+        private void TriggerTokenAndActivityRescan(bool userInitiated)
         {
             if (_disposed != 0)
                 return;
@@ -283,10 +319,12 @@ namespace AgUsage.Core
                 return;
             }
 
-            PublishState();
+            if (userInitiated)
+                PublishState();
 
             Task.Run(() =>
             {
+                bool shouldReactiveQuotaRefresh = false;
                 try
                 {
                     do
@@ -309,11 +347,36 @@ namespace AgUsage.Core
                         DateTime nowUtc = DateTime.UtcNow;
                         DateTime startUtc = WeekWindow.StartUtc(mode, nowUtc, weeklyResetUtc);
                         TokenReport report = _scanner.Scan(startUtc, nowUtc, mode, extraRoots);
+                        var sessionStats = _scanner.GetSessionStats();
+                        ActivityReport activity = _activityScanner.Scan(nowUtc, extraRoots, sessionStats);
 
+                        string actFp = BuildActivityFingerprint(activity);
+                        bool dataChanged;
                         lock (_stateLock)
-                            _latestTokens = report;
+                        {
+                            bool tokensDelta = _lastObservedTotalTokens >= 0 && report.TotalTokens > _lastObservedTotalTokens;
+                            if (tokensDelta)
+                                shouldReactiveQuotaRefresh = true;
 
-                        PublishState();
+                            dataChanged = userInitiated
+                                          || !_hasCompletedFirstScan
+                                          || report.TotalTokens != _latestTokens.TotalTokens
+                                          || report.TodayTokens != _latestTokens.TodayTokens
+                                          || report.LastHourTokens != _latestTokens.LastHourTokens
+                                          || report.Requests != _latestTokens.Requests
+                                          || report.DatabasesFound != _latestTokens.DatabasesFound
+                                          || report.DatabasesFailed != _latestTokens.DatabasesFailed
+                                          || !string.Equals(actFp, _lastActivityFingerprint, StringComparison.Ordinal);
+
+                            _hasCompletedFirstScan = true;
+                            _lastObservedTotalTokens = report.TotalTokens;
+                            _lastActivityFingerprint = actFp;
+                            _latestTokens = report;
+                            _latestActivity = activity;
+                        }
+
+                        if (dataChanged)
+                            PublishState();
                     }
                     while (Interlocked.CompareExchange(ref _tokenPending, 0, 0) != 0 && _disposed == 0);
                 }
@@ -324,10 +387,34 @@ namespace AgUsage.Core
                 finally
                 {
                     Interlocked.Exchange(ref _tokenRunning, 0);
-                    if (_disposed == 0)
+                    if (userInitiated && _disposed == 0)
                         PublishState();
                 }
+
+                // When new tokens are detected in local history, proactively refresh quota (respecting 10s min spacing).
+                if (shouldReactiveQuotaRefresh && _disposed == 0)
+                    TriggerQuotaRefresh(force: false);
             });
+        }
+
+        private static string BuildActivityFingerprint(ActivityReport act)
+        {
+            if (act == null || act.Projects == null || act.Projects.Count == 0)
+                return "0";
+            var sb = new System.Text.StringBuilder(128);
+            sb.Append(act.RunningCount);
+            int max = Math.Min(act.Projects.Count, 4);
+            for (int i = 0; i < max; i++)
+            {
+                var p = act.Projects[i];
+                sb.Append('|').Append(p.SessionId)
+                  .Append(':').Append((int)p.Status)
+                  .Append(':').Append(p.CompletedSteps).Append('/').Append(p.TotalSteps)
+                  .Append(':').Append(p.StepCount)
+                  .Append(':').Append(p.SessionTokens)
+                  .Append(':').Append(p.CurrentAction);
+            }
+            return sb.ToString();
         }
 
         private void ScheduleDebouncedTokenRescan()
@@ -341,19 +428,7 @@ namespace AgUsage.Core
             {
                 timer.Change(TokenDebounceDelay, Timeout.InfiniteTimeSpan);
             }
-            catch
-            {
-                // Ignore if disposed concurrently.
-            }
-        }
-
-        public void SetUpdateInfo(UpdateInfo info)
-        {
-            if (_disposed != 0)
-                return;
-            lock (_stateLock)
-                _latestUpdates = info ?? new UpdateInfo();
-            PublishState();
+            catch { }
         }
 
         private void PublishState()
@@ -370,6 +445,7 @@ namespace AgUsage.Core
                 {
                     Quota = _latestQuota,
                     Tokens = _latestTokens,
+                    Activity = _latestActivity,
                     Updates = _latestUpdates,
                     QuotaRefreshing = Volatile.Read(ref _quotaRunning) != 0,
                     TokensRefreshing = Volatile.Read(ref _tokenRunning) != 0,
@@ -385,10 +461,7 @@ namespace AgUsage.Core
                 {
                     handler(snapshot);
                 }
-                catch
-                {
-                    // Swallow subscriber exceptions to keep engine healthy.
-                }
+                catch { }
             }
         }
 
@@ -422,10 +495,27 @@ namespace AgUsage.Core
                         fsw.Renamed += OnHistoryFileRenamed;
                         _watchers.Add(fsw);
                     }
-                    catch
+                    catch { }
+                }
+
+                // Watch brain directories for live task.md / transcript.jsonl updates
+                var brainDirs = ProjectActivityScanner.GetBrainWatchDirectories(_homeDir);
+                for (int i = 0; i < brainDirs.Count; i++)
+                {
+                    try
                     {
-                        // Ignore unwatched directory errors.
+                        var bfsw = new FileSystemWatcher(brainDirs[i])
+                        {
+                            IncludeSubdirectories = true,
+                            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                            EnableRaisingEvents = true,
+                        };
+                        bfsw.Changed += OnHistoryFileEvent;
+                        bfsw.Created += OnHistoryFileEvent;
+                        bfsw.Renamed += OnHistoryFileRenamed;
+                        _watchers.Add(bfsw);
                     }
+                    catch { }
                 }
 
                 string parentGemini = HistoryLocator.GetParentGeminiDir(_homeDir);
@@ -521,10 +611,7 @@ namespace AgUsage.Core
             {
                 action();
             }
-            catch
-            {
-                // Swallow exceptions inside timer callbacks.
-            }
+            catch { }
         }
 
         private static AppSettings CloneSettings(AppSettings s)
@@ -532,6 +619,7 @@ namespace AgUsage.Core
             return new AppSettings
             {
                 QuotaRefreshSeconds = s.QuotaRefreshSeconds,
+                RealtimePollSeconds = s.RealtimePollSeconds,
                 WeekMode = s.WeekMode,
                 Hotkey = s.Hotkey,
                 SwallowHotkey = s.SwallowHotkey,
@@ -543,6 +631,7 @@ namespace AgUsage.Core
                 ScalePercent = s.ScalePercent,
                 ClickThrough = s.ClickThrough,
                 Minimized = s.Minimized,
+                ShowProjectActivity = s.ShowProjectActivity,
                 ShowOnStartup = s.ShowOnStartup,
                 StartWithWindows = s.StartWithWindows,
                 AutoCheckUpdates = s.AutoCheckUpdates,

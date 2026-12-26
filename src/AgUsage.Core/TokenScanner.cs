@@ -41,6 +41,13 @@ namespace AgUsage.Core
             _cache = new Dictionary<string, CacheEntry>(comparer);
         }
 
+        public sealed class SessionQuickStats
+        {
+            public long TotalTokens;
+            public string LatestModel = "";
+            public DateTime LatestTimestampUtc;
+        }
+
         public int CacheCount
         {
             get
@@ -51,6 +58,37 @@ namespace AgUsage.Core
         }
 
         public int LastReadCount { get; private set; }
+
+        public Dictionary<string, SessionQuickStats> GetSessionStats()
+        {
+            var result = new Dictionary<string, SessionQuickStats>(StringComparer.OrdinalIgnoreCase);
+            lock (_lock)
+            {
+                foreach (var entry in _cache.Values)
+                {
+                    if (entry.Events == null) continue;
+                    for (int i = 0; i < entry.Events.Count; i++)
+                    {
+                        var ev = entry.Events[i];
+                        if (string.IsNullOrEmpty(ev.SessionId)) continue;
+                        SessionQuickStats st;
+                        if (!result.TryGetValue(ev.SessionId, out st))
+                        {
+                            st = new SessionQuickStats();
+                            result[ev.SessionId] = st;
+                        }
+                        st.TotalTokens += ev.TotalTokens;
+                        if (ev.TimestampUtc >= st.LatestTimestampUtc)
+                        {
+                            st.LatestTimestampUtc = ev.TimestampUtc;
+                            if (!string.IsNullOrEmpty(ev.Model))
+                                st.LatestModel = ev.Model;
+                        }
+                    }
+                }
+            }
+            return result;
+        }
 
         public TokenReport Scan(DateTime windowStartUtc, DateTime nowUtc, WeekMode mode, IEnumerable<string> extraRoots)
         {

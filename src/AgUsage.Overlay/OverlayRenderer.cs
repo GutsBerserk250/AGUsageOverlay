@@ -38,6 +38,7 @@ namespace AgUsage.Overlay
         private static readonly Color BarGreen = Color.FromArgb(0x22, 0xC5, 0x5E);
         private static readonly Color BarAmber = Color.FromArgb(0xF5, 0x9E, 0x0B);
         private static readonly Color BarRed = Color.FromArgb(0xEF, 0x44, 0x44);
+        private static readonly Color LiveCyan = Color.FromArgb(0x38, 0xBD, 0xF8);
 
         private static readonly Color TextPrimary = Color.FromArgb(245, 241, 245, 249);
         private static readonly Color TextSecondary = Color.FromArgb(220, 148, 163, 184);
@@ -246,8 +247,20 @@ namespace AgUsage.Overlay
         private static string BuildMinimizedSummary(UsageState state)
         {
             var parts = new List<string>();
+            if (state.Activity != null && state.Activity.RunningCount > 0 && state.Activity.Projects != null && state.Activity.Projects.Count > 0)
+            {
+                var p = state.Activity.Projects[0];
+                string prog = p.TotalSteps > 0
+                    ? " " + p.CompletedSteps + "/" + p.TotalSteps
+                    : (p.StepCount > 0 ? " P" + p.StepCount : "");
+                string name = string.IsNullOrEmpty(p.ProjectName) ? "Activo" : p.ProjectName;
+                if (name.Length > 14) name = name.Substring(0, 13) + "…";
+                parts.Add(name + prog);
+            }
             if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok && state.Quota.Groups != null)
             {
+                int quotaBudget = parts.Count > 0 ? 1 : 2;
+                int added = 0;
                 foreach (var grp in state.Quota.Groups)
                 {
                     QuotaBucket wk = null;
@@ -265,8 +278,9 @@ namespace AgUsage.Overlay
                                    : grp.Family == ModelFamily.Gpt ? "O" : "M";
                         int usedPct = (int)Math.Round(wk.UsedFraction.Value * 100);
                         parts.Add(tag + " " + usedPct + "%");
+                        added++;
                     }
-                    if (parts.Count >= 2) break;
+                    if (added >= quotaBudget) break;
                 }
             }
             if (state.Tokens != null && state.Tokens.TotalTokens > 0)
@@ -284,6 +298,7 @@ namespace AgUsage.Overlay
 
         private static Color ResolveStatusColor(UsageState state)
         {
+            if (state.Activity != null && state.Activity.RunningCount > 0) return LiveCyan;
             if (state.QuotaRefreshing || state.TokensRefreshing) return BarAmber;
             if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok) return BarGreen;
             if (state.Quota != null && state.Quota.Status == QuotaStatus.Unknown) return ColorOther;
@@ -339,6 +354,15 @@ namespace AgUsage.Overlay
             {
                 float bannerH = MeasureAndDrawUpdateBanner(g, padX, y, contentW, s, state.Updates, f, paint, hover == OverlayHoverTarget.UpdateBanner, hit);
                 y += bannerH + (compact ? 7f : 9f) * s;
+            }
+
+            // ===== SECTION: ACTIVIDAD DE PROYECTOS (LIVE) =====
+            if (settings.ShowProjectActivity)
+            {
+                if (paint) DrawDivider(g, padX, y, contentW);
+                y += (compact ? 7f : 9f) * s;
+                float actH = MeasureAndDrawProjectActivity(g, padX, y, contentW, s, state.Activity, nowUtc, compact, f, paint);
+                y += actH + (compact ? 8f : 10f) * s;
             }
 
             if (paint) DrawDivider(g, padX, y, contentW);
@@ -779,6 +803,295 @@ namespace AgUsage.Overlay
             {
                 g.DrawString(titleStr, f.Title, tbr, titleRect, sf);
             }
+        }
+
+        private static float MeasureAndDrawProjectActivity(
+            Graphics g,
+            float x,
+            float y,
+            float w,
+            float s,
+            ActivityReport activity,
+            DateTime nowUtc,
+            bool compact,
+            FontPack f,
+            bool paint)
+        {
+            var visibleProjects = new List<ProjectActivity>();
+            if (activity != null && activity.Projects != null)
+            {
+                for (int i = 0; i < activity.Projects.Count && visibleProjects.Count < 3; i++)
+                {
+                    var p = activity.Projects[i];
+                    if (p.IsRunning || p.Status == ProjectActivityStatus.Recent)
+                        visibleProjects.Add(p);
+                }
+            }
+
+            int runningCount = activity != null ? activity.RunningCount : 0;
+            float startY = y;
+
+            // Section header
+            float secH = 16f * s;
+            if (paint)
+            {
+                DrawSectionLabel(g, runningCount > 0 ? "PROYECTOS EN EJECUCIÓN" : "ACTIVIDAD DE PROYECTOS", x, y + 1f * s, f.Section);
+                if (runningCount > 0)
+                {
+                    string pillText = runningCount == 1 ? "• 1 activo" : "• " + runningCount + " activos";
+                    DrawPill(g, pillText, x + w, y - 1.5f * s, f.TinyBold,
+                        Color.FromArgb(240, 125, 211, 252),
+                        Color.FromArgb(30, 56, 189, 248),
+                        Color.FromArgb(72, 56, 189, 248), s, alignRight: true);
+                }
+                else
+                {
+                    DrawRightText(g, "en espera", x + w, y + 0.5f * s, f.Tiny, TextMuted);
+                }
+            }
+            y += secH + (compact ? 5f : 6f) * s;
+
+            if (visibleProjects.Count == 0)
+            {
+                float idleH = (compact ? 24f : 26f) * s;
+                if (paint)
+                {
+                    var rect = new RectangleF(x, y, w, idleH);
+                    using (var path = RoundRect(rect, 7f * s))
+                    {
+                        using (var br = new SolidBrush(CardSurface)) g.FillPath(br, path);
+                        using (var pen = new Pen(CardBorder, 1f)) g.DrawPath(pen, path);
+                    }
+                    float dotD = 6.5f * s;
+                    DrawDot(g, Color.FromArgb(140, ColorOther.R, ColorOther.G, ColorOther.B), x + 10f * s, y + (idleH - dotD) / 2f, dotD);
+                    var tr = new RectangleF(x + 22f * s, y, w - 30f * s, idleH);
+                    using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                    {
+                        Alignment = StringAlignment.Near,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                    })
+                    using (var br = new SolidBrush(TextMuted))
+                    {
+                        g.DrawString("Sin proyectos ejecutándose ahora · monitoreo en vivo", f.Tiny, br, tr, sf);
+                    }
+                }
+                y += idleH;
+                return y - startY;
+            }
+
+            // Smooth 0..1 breathing/scanning phase from current clock
+            double phase = (nowUtc.Ticks / TimeSpan.TicksPerMillisecond % 2000L) / 2000.0;
+
+            for (int i = 0; i < visibleProjects.Count; i++)
+            {
+                float ch = MeasureAndDrawProjectCard(g, x, y, w, s, visibleProjects[i], nowUtc, phase, compact, f, paint);
+                y += ch;
+                if (i < visibleProjects.Count - 1)
+                    y += (compact ? 5f : 6f) * s;
+            }
+
+            return y - startY;
+        }
+
+        private static float MeasureAndDrawProjectCard(
+            Graphics g,
+            float x,
+            float y,
+            float w,
+            float s,
+            ProjectActivity proj,
+            DateTime nowUtc,
+            double phase,
+            bool compact,
+            FontPack f,
+            bool paint)
+        {
+            bool running = proj.IsRunning;
+            bool hasActionLine = !compact && !string.IsNullOrWhiteSpace(proj.CurrentAction);
+            bool hasBar = proj.ProgressFraction.HasValue || running;
+
+            float padX = 10f * s;
+            float padY = (compact ? 6f : 8f) * s;
+            float row1H = 16f * s;
+            float row2H = (!compact && !string.IsNullOrWhiteSpace(proj.TaskTitle) &&
+                           !string.Equals(proj.TaskTitle, proj.ProjectName, StringComparison.OrdinalIgnoreCase))
+                          ? 14f * s : 0f;
+            float barH = hasBar ? (compact ? 9f : 11f) * s : 0f;
+            float actionH = hasActionLine ? 14f * s : 0f;
+
+            float totalH = padY * 2f + row1H
+                + (row2H > 0 ? 2f * s + row2H : 0f)
+                + (barH > 0 ? 4f * s + barH : 0f)
+                + (actionH > 0 ? 3f * s + actionH : 0f);
+
+            if (!paint) return totalH;
+
+            Color accent = running ? LiveCyan : ColorOther;
+            var cardRect = new RectangleF(x, y, w, totalH);
+            using (var cp = RoundRect(cardRect, 9f * s))
+            {
+                Color bg = running ? Color.FromArgb(20, 56, 189, 248) : CardSurface;
+                Color border = running ? Color.FromArgb(62, 56, 189, 248) : CardBorder;
+                using (var br = new SolidBrush(bg)) g.FillPath(br, cp);
+                using (var pen = new Pen(border, 1f)) g.DrawPath(pen, cp);
+            }
+
+            float ix = x + padX;
+            float iw = w - padX * 2f;
+            float cy = y + padY;
+
+            // Row 1: pulsing dot + project name + right status/progress metric
+            float dotD = 7.5f * s;
+            float dotY = cy + (row1H - dotD) / 2f;
+            if (running)
+            {
+                double pulse = 0.5 + 0.5 * Math.Sin(phase * Math.PI * 2.0);
+                int haloAlpha = (int)Math.Round(35 + 65 * pulse);
+                float haloExpand = (float)(2.0 + 1.8 * pulse) * s;
+                DrawDot(g, Color.FromArgb(haloAlpha, LiveCyan.R, LiveCyan.G, LiveCyan.B), ix - haloExpand, dotY - haloExpand, dotD + haloExpand * 2f);
+            }
+            DrawDot(g, accent, ix, dotY, dotD);
+
+            string rightMetric;
+            if (proj.ProgressFraction.HasValue)
+            {
+                int pct = (int)Math.Round(proj.ProgressFraction.Value * 100);
+                rightMetric = proj.CompletedSteps + "/" + proj.TotalSteps + " · " + pct + " %";
+            }
+            else if (running)
+            {
+                rightMetric = proj.StepCount > 0 ? "Paso " + proj.StepCount + " · activo" : "EN EJECUCIÓN";
+            }
+            else
+            {
+                rightMetric = FormatRelative(proj.LastActivityUtc, nowUtc);
+            }
+
+            var rightSz = g.MeasureString(rightMetric, f.TinyBold);
+            float nameLeft = ix + dotD + 6.5f * s;
+            float nameAvailW = Math.Max(40f, (ix + iw) - nameLeft - rightSz.Width - 8f * s);
+
+            string headerLabel = proj.ProjectName;
+            if (!string.IsNullOrEmpty(proj.Client))
+                headerLabel += " · " + proj.Client;
+
+            var nameRect = new RectangleF(nameLeft, cy, nameAvailW, row1H);
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var br = new SolidBrush(TextPrimary))
+            {
+                g.DrawString(headerLabel, f.SmallBold, br, nameRect, sf);
+            }
+
+            DrawRightText(g, rightMetric, ix + iw, cy + 1f * s, f.TinyBold, running ? Color.FromArgb(245, 125, 211, 252) : TextSecondary);
+            cy += row1H;
+
+            // Row 2: Task title + session tokens
+            if (row2H > 0)
+            {
+                cy += 2f * s;
+                string tokText = proj.SessionTokens > 0 ? Fmt.Tokens(proj.SessionTokens) + " tok" : "";
+                float tokW = string.IsNullOrEmpty(tokText) ? 0f : g.MeasureString(tokText, f.Tiny).Width + 6f * s;
+                var taskRect = new RectangleF(ix, cy, Math.Max(30f, iw - tokW), row2H);
+                using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    Trimming = StringTrimming.EllipsisCharacter,
+                })
+                using (var br = new SolidBrush(TextSecondary))
+                {
+                    g.DrawString(proj.TaskTitle, f.Tiny, br, taskRect, sf);
+                }
+                if (!string.IsNullOrEmpty(tokText))
+                {
+                    DrawRightText(g, tokText, ix + iw, cy + 0.5f * s, f.Tiny, TextMuted);
+                }
+                cy += row2H;
+            }
+
+            // Row 3: Progress bar (determinate or live animated activity bar)
+            if (hasBar)
+            {
+                cy += 4f * s;
+                float bh = (compact ? 4.5f : 5.5f) * s;
+                float by = cy + (barH - bh) / 2f;
+                var trackRect = new RectangleF(ix, by, iw, bh);
+                using (var tp = RoundRect(trackRect, bh / 2f))
+                using (var tbr = new SolidBrush(TrackColor))
+                {
+                    g.FillPath(tbr, tp);
+                }
+
+                if (proj.ProgressFraction.HasValue)
+                {
+                    float frac = (float)proj.ProgressFraction.Value;
+                    float fillW = Math.Max(frac > 0f ? bh : 0f, iw * frac);
+                    if (fillW > 0.5f)
+                    {
+                        var fillRect = new RectangleF(ix, by, Math.Min(iw, fillW), bh);
+                        Color barCol = frac >= 0.999f ? BarGreen : LiveCyan;
+                        if (fillRect.Width <= bh + 1f)
+                        {
+                            DrawDot(g, barCol, fillRect.X, fillRect.Y, bh);
+                        }
+                        else
+                        {
+                            using (var fp = RoundRect(fillRect, bh / 2f))
+                            using (var lg = new LinearGradientBrush(fillRect, ColorGemini, barCol, LinearGradientMode.Horizontal))
+                            {
+                                g.FillPath(lg, fp);
+                            }
+                        }
+                    }
+                }
+                else if (running)
+                {
+                    // Indeterminate smooth scanning pill
+                    float segW = Math.Max(bh * 3f, iw * 0.28f);
+                    float travel = Math.Max(0f, iw - segW);
+                    // Ping-pong motion: 0 -> 1 -> 0
+                    double t = phase <= 0.5 ? (phase * 2.0) : ((1.0 - phase) * 2.0);
+                    float segX = ix + (float)(travel * t);
+                    var segRect = new RectangleF(segX, by, segW, bh);
+                    using (var fp = RoundRect(segRect, bh / 2f))
+                    using (var lg = new LinearGradientBrush(segRect, ColorGemini, LiveCyan, LinearGradientMode.Horizontal))
+                    {
+                        g.FillPath(lg, fp);
+                    }
+                }
+                cy += barH;
+            }
+
+            // Row 4: Current action + model tag
+            if (actionH > 0)
+            {
+                cy += 3f * s;
+                string modelTag = proj.ModelDisplay ?? "";
+                float modelW = string.IsNullOrEmpty(modelTag) ? 0f : g.MeasureString(modelTag, f.Tiny).Width + 8f * s;
+                var actRect = new RectangleF(ix, cy, Math.Max(30f, iw - modelW), actionH);
+                using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    Trimming = StringTrimming.EllipsisCharacter,
+                })
+                using (var br = new SolidBrush(running ? Color.FromArgb(225, 203, 213, 225) : TextMuted))
+                {
+                    g.DrawString(proj.CurrentAction, f.Tiny, br, actRect, sf);
+                }
+                if (!string.IsNullOrEmpty(modelTag))
+                {
+                    DrawRightText(g, modelTag, ix + iw, cy + 0.5f * s, f.Tiny, TextMuted);
+                }
+            }
+
+            return totalH;
         }
 
         private static float MeasureAndDrawQuotaGroup(

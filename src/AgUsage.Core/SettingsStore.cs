@@ -28,6 +28,7 @@ namespace AgUsage.Core
 
                 var s = new AppSettings();
                 s.QuotaRefreshSeconds = ClampInt(ReadInt(dict, "QuotaRefreshSeconds", defaults.QuotaRefreshSeconds), 15, 3600);
+                s.RealtimePollSeconds = ClampInt(ReadInt(dict, "RealtimePollSeconds", defaults.RealtimePollSeconds), 1, 30);
                 s.WeekMode = ReadEnum(dict, "WeekMode", defaults.WeekMode);
                 s.Hotkey = ReadEnum(dict, "Hotkey", defaults.Hotkey);
                 s.SwallowHotkey = ReadBool(dict, "SwallowHotkey", defaults.SwallowHotkey);
@@ -42,6 +43,7 @@ namespace AgUsage.Core
                 s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 75, 180);
                 s.ClickThrough = ReadBool(dict, "ClickThrough", defaults.ClickThrough);
                 s.Minimized = ReadBool(dict, "Minimized", defaults.Minimized);
+                s.ShowProjectActivity = ReadBool(dict, "ShowProjectActivity", defaults.ShowProjectActivity);
                 s.ShowOnStartup = ReadBool(dict, "ShowOnStartup", defaults.ShowOnStartup);
                 s.StartWithWindows = ReadBool(dict, "StartWithWindows", defaults.StartWithWindows);
                 s.AutoCheckUpdates = ReadBool(dict, "AutoCheckUpdates", defaults.AutoCheckUpdates);
@@ -87,6 +89,7 @@ namespace AgUsage.Core
                 var dict = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "QuotaRefreshSeconds", ClampInt(s.QuotaRefreshSeconds, 15, 3600) },
+                    { "RealtimePollSeconds", ClampInt(s.RealtimePollSeconds, 1, 30) },
                     { "WeekMode", (int)s.WeekMode },
                     { "Hotkey", (int)s.Hotkey },
                     { "SwallowHotkey", s.SwallowHotkey },
@@ -98,6 +101,7 @@ namespace AgUsage.Core
                     { "ScalePercent", ClampInt(s.ScalePercent, 75, 180) },
                     { "ClickThrough", s.ClickThrough },
                     { "Minimized", s.Minimized },
+                    { "ShowProjectActivity", s.ShowProjectActivity },
                     { "ShowOnStartup", s.ShowOnStartup },
                     { "StartWithWindows", s.StartWithWindows },
                     { "AutoCheckUpdates", s.AutoCheckUpdates },

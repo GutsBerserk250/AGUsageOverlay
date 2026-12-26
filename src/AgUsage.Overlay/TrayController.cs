@@ -33,9 +33,11 @@ namespace AgUsage.Overlay
         private ToolStripMenuItem _clickThroughItem;
         private ToolStripMenuItem _breakdownItem;
         private ToolStripMenuItem _compactItem;
+        private ToolStripMenuItem _projectActivityItem;
         private ToolStripMenuItem _autoStartItem;
         private ToolStripMenuItem _autoUpdateItem;
         private ToolStripMenuItem _updateStatusItem;
+        private ToolStripMenuItem _realtimeMenu;
         private ToolStripMenuItem _intervalMenu;
         private ToolStripMenuItem _weekMenu;
         private ToolStripMenuItem _hotkeyMenu;
@@ -145,7 +147,9 @@ namespace AgUsage.Overlay
         {
             if (state == null) return "AG Usage Overlay";
 
-            string parts = "AG Usage";
+            string parts = (state.Activity != null && state.Activity.RunningCount > 0)
+                ? "• " + state.Activity.RunningCount + " activo" + (state.Activity.RunningCount > 1 ? "s" : "")
+                : "AG Usage";
             if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok && state.Quota.Groups.Count > 0)
             {
                 foreach (var g in state.Quota.Groups)
@@ -193,8 +197,15 @@ namespace AgUsage.Overlay
             _clickThroughItem.Checked = _settings.ClickThrough;
             _breakdownItem.Checked = _settings.ShowTokenBreakdown;
             _compactItem.Checked = _settings.Compact;
+            _projectActivityItem.Checked = _settings.ShowProjectActivity;
             _autoStartItem.Checked = _settings.StartWithWindows;
             _autoUpdateItem.Checked = _settings.AutoCheckUpdates;
+
+            foreach (ToolStripItem raw in _realtimeMenu.DropDownItems)
+            {
+                var item = raw as ToolStripMenuItem;
+                if (item != null) item.Checked = Equals(item.Tag, _settings.RealtimePollSeconds);
+            }
 
             foreach (ToolStripItem raw in _intervalMenu.DropDownItems)
             {
@@ -291,8 +302,18 @@ namespace AgUsage.Overlay
             menu.Items.Add(new ToolStripMenuItem("Actualizar ahora", null, (_, __) => _onRefreshNow?.Invoke()));
             menu.Items.Add(new ToolStripSeparator());
 
-            // Intervalo de cuota
+            // Actualización en vivo (tokens + proyectos)
+            _realtimeMenu = new ToolStripMenuItem("Actualización en vivo");
+            AddRealtimeItem(_realtimeMenu, "1 s (ultra)", 1);
+            AddRealtimeItem(_realtimeMenu, "2 s (tiempo real)", 2);
+            AddRealtimeItem(_realtimeMenu, "5 s (balanceado)", 5);
+            AddRealtimeItem(_realtimeMenu, "15 s (ahorro)", 15);
+            WireTopMostDropDown(_realtimeMenu);
+            menu.Items.Add(_realtimeMenu);
+
+            // Intervalo de cuota (agy)
             _intervalMenu = new ToolStripMenuItem("Intervalo de cuota");
+            AddIntervalItem(_intervalMenu, "15 s (rápido)", 15);
             AddIntervalItem(_intervalMenu, "30 s", 30);
             AddIntervalItem(_intervalMenu, "1 min", 60);
             AddIntervalItem(_intervalMenu, "2 min", 120);
@@ -388,6 +409,13 @@ namespace AgUsage.Overlay
             });
             menu.Items.Add(_compactItem);
 
+            _projectActivityItem = new ToolStripMenuItem("Mostrar actividad de proyectos", null, (_, __) =>
+            {
+                _settings.ShowProjectActivity = !_settings.ShowProjectActivity;
+                NotifyChanged();
+            });
+            menu.Items.Add(_projectActivityItem);
+
             menu.Items.Add(new ToolStripSeparator());
 
             // Actualizaciones
@@ -426,6 +454,15 @@ namespace AgUsage.Overlay
             menu.Items.Add(new ToolStripMenuItem("Salir", null, (_, __) => _onExit?.Invoke()));
 
             return menu;
+        }
+
+        private void AddRealtimeItem(ToolStripMenuItem parent, string label, int seconds)
+        {
+            parent.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, __) =>
+            {
+                _settings.RealtimePollSeconds = seconds;
+                NotifyChanged();
+            }) { Tag = seconds });
         }
 
         private void AddIntervalItem(ToolStripMenuItem parent, string label, int seconds)

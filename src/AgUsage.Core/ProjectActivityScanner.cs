@@ -1,0 +1,1276 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace AgUsage.Core
+{
+    /// <summary>
+    /// Lightweight, 100% read-only real-time monitor for active Antigravity projects and task progress.
+    /// Reads:
+    ///   1) Recently touched conversation DBs (.db / .db-wal mtime + step count + latest step blob),
+    ///   2) Brain artifacts (task.md checklists &amp; transcript.jsonl tail for update_steps / update_focus),
+    ///   3) Optional IDE state.vscdb trajectorySummaries &amp; conversation_summaries.db for workspace/title metadata.
+    /// Cached by file (size, mtime) so idle 2-second polls do near-zero I/O and never lock Antigravity.
+    /// </summary>
+    public sealed class ProjectActivityScanner
+    {
+        private const int RunningRecencySeconds = 35;
+        private const int ActiveFlagRecencySeconds = 90;
+        private const int InProgressChecklistRecencySeconds = 180;
+        private const int RecentWindowMinutes = 20;
+        private const int MaxInspectedConversations = 8;
+        private const int TranscriptTailBytes = 48 * 1024;
+
+        private static readonly Regex CheckboxRegex = new Regex(
+            @"^\s*[-*+]\s*\[([ xX/])\]\s+(.+)$",
+            RegexOptions.Compiled);
+        private static readonly Regex FileUriRegex = new Regex(
+            @"file:///[^\x00-\x1F""'<>\]\)\s]{2,260}",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private readonly string _homeDir;
+        private readonly string _appDataDir;
+        private readonly object _cacheLock = new object();
+
+        // Cache for IDE state.vscdb summaries
+        private long _vscdbSize;
+        private DateTime _vscdbMtimeUtc;
+        private Dictionary<string, SummaryMeta> _vscdbSummaries = new Dictionary<string, SummaryMeta>(StringComparer.OrdinalIgnoreCase);
+
+        // Cache for per-conversation quick step probe
+        private readonly Dictionary<string, DbQuickCache> _dbQuickCache = new Dictionary<string, DbQuickCache>(StringComparer.OrdinalIgnoreCase);
+
+        // Cache for brain folder parsing (task.md + transcript.jsonl)
+        private readonly Dictionary<string, BrainCache> _brainCache = new Dictionary<string, BrainCache>(StringComparer.OrdinalIgnoreCase);
+
+        internal sealed class SummaryMeta
+        {
+            public string Title = "";
+            public string ProjectName = "";
+            public string CurrentAction = "";
+            public bool IsActive;
+            public int TurnCount;
+            public DateTime UpdatedUtc;
+        }
+
+        private sealed class DbQuickCache
+        {
+            public long DbSize;
+            public DateTime DbMtimeUtc;
+            public long WalSize;
+            public DateTime WalMtimeUtc;
+            public int StepCount;
+            public string ProjectName = "";
+            public string TaskTitle = "";
+            public string CurrentAction = "";
+            public int CompletedSteps;
+            public int TotalSteps;
+        }
+
+        private sealed class BrainCache
+        {
+            public long TaskSize;
+            public DateTime TaskMtimeUtc;
+            public long TranscriptSize;
+            public DateTime TranscriptMtimeUtc;
+            public string TaskTitle = "";
+            public string CurrentAction = "";
+            public int CompletedSteps;
+            public int TotalSteps;
+            public bool HasInProgressStep;
+        }
+
+        public ProjectActivityScanner()
+            : this(null, null)
+        {
+        }
+
+        public ProjectActivityScanner(string homeDirOverride, string appDataDirOverride = null)
+        {
+            _homeDir = homeDirOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            _appDataDir = appDataDirOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        }
+
+        public ActivityReport Scan(
+            DateTime nowUtc,
+            IEnumerable<string> extraRoots,
+            Dictionary<string, TokenScanner.SessionQuickStats> sessionStats)
+        {
+            DateTime now = WeekWindow.EnsureUtc(nowUtc);
+            var report = new ActivityReport { ScannedUtc = now };
+
+            try
+            {
+                var dbs = HistoryLocator.FindDatabases(_homeDir, extraRoots);
+                var summaries = LoadIdeSummaries();
+
+                // Collect candidate sessions from local conversation DBs sorted by most recent write (.db or -wal)
+                var candidates = new List<CandidateDb>(dbs.Count);
+                DateTime cutoff24h = now.AddHours(-24);
+
+                for (int i = 0; i < dbs.Count; i++)
+                {
+                    var db = dbs[i];
+                    long dbSize, walSize;
+                    DateTime dbMtime, walMtime;
+                    if (!TryStat(db.Path, out dbSize, out dbMtime, out walSize, out walMtime))
+                        continue;
+
+                    DateTime latestWrite = walMtime > dbMtime ? walMtime : dbMtime;
+                    if (latestWrite < cutoff24h)
+                        continue;
+
+                    candidates.Add(new CandidateDb
+                    {
+                        Db = db,
+                        DbSize = dbSize,
+                        DbMtimeUtc = dbMtime,
+                        WalSize = walSize,
+                        WalMtimeUtc = walMtime,
+                        LatestWriteUtc = latestWrite,
+                    });
+                }
+
+                candidates.Sort((a, b) => b.LatestWriteUtc.CompareTo(a.LatestWriteUtc));
+
+                int limit = Math.Min(candidates.Count, MaxInspectedConversations);
+                var brainIndex = DiscoverBrainDirectories(_homeDir);
+                var seenSessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < limit; i++)
+                {
+                    var c = candidates[i];
+                    if (string.IsNullOrEmpty(c.Db.SessionId) || !seenSessions.Add(c.Db.SessionId))
+                        continue;
+
+                    var proj = BuildProjectActivity(c, summaries, brainIndex, sessionStats, now);
+                    if (proj != null)
+                        report.Projects.Add(proj);
+                }
+
+                // Also check brain-only active sessions (e.g. fresh task.md / transcript before DB flush)
+                foreach (var kv in brainIndex)
+                {
+                    if (seenSessions.Contains(kv.Key))
+                        continue;
+                    var brain = ParseBrainDir(kv.Key, kv.Value);
+                    DateTime latestBrain = brain.TranscriptMtimeUtc > brain.TaskMtimeUtc ? brain.TranscriptMtimeUtc : brain.TaskMtimeUtc;
+                    if (latestBrain == DateTime.MinValue || (now - latestBrain).TotalMinutes > RecentWindowMinutes)
+                        continue;
+
+                    SummaryMeta meta;
+                    summaries.TryGetValue(kv.Key, out meta);
+                    double ageSec = Math.Max(0, (now - latestBrain).TotalSeconds);
+                    var status = (ageSec <= RunningRecencySeconds || (brain.HasInProgressStep && ageSec <= InProgressChecklistRecencySeconds))
+                        ? ProjectActivityStatus.Running
+                        : ProjectActivityStatus.Recent;
+
+                    report.Projects.Add(new ProjectActivity
+                    {
+                        SessionId = kv.Key,
+                        ProjectName = meta != null && !string.IsNullOrEmpty(meta.ProjectName) ? meta.ProjectName : "Proyecto local",
+                        TaskTitle = FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "", ShortId(kv.Key)),
+                        CurrentAction = FirstNonEmpty(brain.CurrentAction, meta != null ? meta.CurrentAction : "", status == ProjectActivityStatus.Running ? "Ejecutando tarea…" : "Actividad reciente"),
+                        Client = "App",
+                        Status = status,
+                        CompletedSteps = brain.CompletedSteps,
+                        TotalSteps = brain.TotalSteps,
+                        LastActivityUtc = latestBrain,
+                    });
+                }
+
+                // Sort: Running first, then Recent, then most recent timestamp
+                report.Projects.Sort((a, b) =>
+                {
+                    int sc = ((int)b.Status).CompareTo((int)a.Status);
+                    if (sc != 0) return sc;
+                    return b.LastActivityUtc.CompareTo(a.LastActivityUtc);
+                });
+
+                int running = 0;
+                for (int i = 0; i < report.Projects.Count; i++)
+                {
+                    if (report.Projects[i].IsRunning) running++;
+                }
+                report.RunningCount = running;
+            }
+            catch
+            {
+                // Activity monitor must never crash the overlay.
+            }
+
+            return report;
+        }
+
+        private sealed class CandidateDb
+        {
+            public HistoryDb Db;
+            public long DbSize;
+            public DateTime DbMtimeUtc;
+            public long WalSize;
+            public DateTime WalMtimeUtc;
+            public DateTime LatestWriteUtc;
+        }
+
+        private ProjectActivity BuildProjectActivity(
+            CandidateDb c,
+            Dictionary<string, SummaryMeta> summaries,
+            Dictionary<string, string> brainIndex,
+            Dictionary<string, TokenScanner.SessionQuickStats> sessionStats,
+            DateTime nowUtc)
+        {
+            string sid = c.Db.SessionId;
+            SummaryMeta meta;
+            summaries.TryGetValue(sid, out meta);
+
+            DbQuickCache quick = ReadDbQuickCached(c);
+
+            BrainCache brain = null;
+            string brainDir;
+            if (brainIndex.TryGetValue(sid, out brainDir))
+            {
+                brain = ParseBrainDir(sid, brainDir);
+            }
+
+            DateTime lastAct = c.LatestWriteUtc;
+            if (brain != null)
+            {
+                if (brain.TaskMtimeUtc > lastAct) lastAct = brain.TaskMtimeUtc;
+                if (brain.TranscriptMtimeUtc > lastAct) lastAct = brain.TranscriptMtimeUtc;
+            }
+            if (meta != null && meta.UpdatedUtc > lastAct)
+                lastAct = meta.UpdatedUtc;
+
+            double ageSec = Math.Max(0, (nowUtc - lastAct).TotalSeconds);
+
+            bool hasInProgress = (brain != null && brain.HasInProgressStep)
+                                 || (quick.TotalSteps > 0 && quick.CompletedSteps < quick.TotalSteps);
+
+            ProjectActivityStatus status;
+            if (ageSec <= RunningRecencySeconds)
+                status = ProjectActivityStatus.Running;
+            else if (meta != null && meta.IsActive && ageSec <= ActiveFlagRecencySeconds)
+                status = ProjectActivityStatus.Running;
+            else if (hasInProgress && ageSec <= InProgressChecklistRecencySeconds)
+                status = ProjectActivityStatus.Running;
+            else if (ageSec <= RecentWindowMinutes * 60)
+                status = ProjectActivityStatus.Recent;
+            else
+                status = ProjectActivityStatus.Idle;
+
+            // Keep overlay focused: only show Running, Recent, or the single most-recent project today
+            int completed = 0;
+            int total = 0;
+            if (brain != null && brain.TotalSteps > 0)
+            {
+                completed = brain.CompletedSteps;
+                total = brain.TotalSteps;
+            }
+            else if (quick.TotalSteps > 0)
+            {
+                completed = quick.CompletedSteps;
+                total = quick.TotalSteps;
+            }
+
+            string projectName = FirstNonEmpty(
+                meta != null ? meta.ProjectName : "",
+                quick.ProjectName,
+                "Antigravity " + (string.IsNullOrEmpty(c.Db.Client) ? "Local" : c.Db.Client));
+
+            string taskTitle = FirstNonEmpty(
+                meta != null ? meta.Title : "",
+                brain != null ? brain.TaskTitle : "",
+                quick.TaskTitle,
+                "Sesión " + ShortId(sid));
+
+            string currentAction = FirstNonEmpty(
+                brain != null ? brain.CurrentAction : "",
+                quick.CurrentAction,
+                meta != null ? meta.CurrentAction : "",
+                status == ProjectActivityStatus.Running ? "Procesando paso…" : "En espera");
+
+            long sessTokens = 0;
+            string modelDisplay = "";
+            TokenScanner.SessionQuickStats st;
+            if (sessionStats != null && sessionStats.TryGetValue(sid, out st))
+            {
+                sessTokens = st.TotalTokens;
+                if (!string.IsNullOrEmpty(st.LatestModel))
+                    modelDisplay = ModelNames.Display(st.LatestModel);
+            }
+
+            int stepCount = Math.Max(quick.StepCount, meta != null ? meta.TurnCount : 0);
+
+            return new ProjectActivity
+            {
+                SessionId = sid,
+                ProjectName = Truncate(projectName, 44),
+                TaskTitle = Truncate(taskTitle, 72),
+                CurrentAction = Truncate(currentAction, 88),
+                Client = c.Db.Client ?? "",
+                ModelDisplay = modelDisplay,
+                Status = status,
+                CompletedSteps = completed,
+                TotalSteps = total,
+                StepCount = stepCount,
+                SessionTokens = sessTokens,
+                LastActivityUtc = lastAct,
+            };
+        }
+
+        // =========================================================================
+        // 1) Brain directory discovery + task.md / transcript.jsonl parsing
+        // =========================================================================
+
+        public static List<string> GetBrainWatchDirectories(string homeDir)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(homeDir)) return result;
+
+            string[] rels =
+            {
+                Path.Combine(".gemini", "antigravity", "brain"),
+                Path.Combine(".gemini", "antigravity-cli", "brain"),
+                Path.Combine(".gemini", "antigravity-ide", "brain"),
+                Path.Combine(".gemini", "jetski", "brain"),
+            };
+
+            for (int i = 0; i < rels.Length; i++)
+            {
+                try
+                {
+                    string full = Path.Combine(homeDir, rels[i]);
+                    if (Directory.Exists(full))
+                        result.Add(full);
+                }
+                catch { }
+            }
+            return result;
+        }
+
+        private static Dictionary<string, string> DiscoverBrainDirectories(string homeDir)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var roots = GetBrainWatchDirectories(homeDir);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                try
+                {
+                    string[] subs = Directory.GetDirectories(roots[i]);
+                    for (int j = 0; j < subs.Length; j++)
+                    {
+                        string name = Path.GetFileName(subs[j]);
+                        if (!string.IsNullOrEmpty(name) && !map.ContainsKey(name))
+                            map[name] = subs[j];
+                    }
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        private BrainCache ParseBrainDir(string sessionId, string brainDir)
+        {
+            string taskPath = Path.Combine(brainDir, "task.md");
+            string transcriptPath = Path.Combine(brainDir, ".system_generated", "logs", "transcript.jsonl");
+
+            long taskSize = 0, trSize = 0;
+            DateTime taskMtime = DateTime.MinValue, trMtime = DateTime.MinValue;
+
+            TryStatSingle(taskPath, out taskSize, out taskMtime);
+            TryStatSingle(transcriptPath, out trSize, out trMtime);
+
+            lock (_cacheLock)
+            {
+                BrainCache cached;
+                if (_brainCache.TryGetValue(sessionId, out cached) &&
+                    cached.TaskSize == taskSize && cached.TaskMtimeUtc == taskMtime &&
+                    cached.TranscriptSize == trSize && cached.TranscriptMtimeUtc == trMtime)
+                {
+                    return cached;
+                }
+            }
+
+            var parsed = new BrainCache
+            {
+                TaskSize = taskSize,
+                TaskMtimeUtc = taskMtime,
+                TranscriptSize = trSize,
+                TranscriptMtimeUtc = trMtime,
+            };
+
+            if (taskSize > 0 && taskSize <= 256 * 1024)
+            {
+                try
+                {
+                    string text = ReadFileShared(taskPath, 256 * 1024);
+                    ParseTaskMarkdown(text, parsed);
+                }
+                catch { }
+            }
+
+            if (trSize > 0)
+            {
+                try
+                {
+                    string tail = ReadFileTailShared(transcriptPath, TranscriptTailBytes);
+                    ParseTranscriptTail(tail, parsed);
+                }
+                catch { }
+            }
+
+            lock (_cacheLock)
+            {
+                _brainCache[sessionId] = parsed;
+            }
+            return parsed;
+        }
+
+        public static void ParseTaskMarkdown(string markdown, out string title, out string currentAction, out int completed, out int total, out bool hasInProgress)
+        {
+            var bc = new BrainCache();
+            ParseTaskMarkdown(markdown, bc);
+            title = bc.TaskTitle;
+            currentAction = bc.CurrentAction;
+            completed = bc.CompletedSteps;
+            total = bc.TotalSteps;
+            hasInProgress = bc.HasInProgressStep;
+        }
+
+        private static void ParseTaskMarkdown(string markdown, BrainCache target)
+        {
+            if (string.IsNullOrEmpty(markdown)) return;
+            string firstPending = "";
+            string inProgress = "";
+            int done = 0;
+            int total = 0;
+
+            using (var sr = new StringReader(markdown))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    string trimmed = line.Trim();
+                    if (string.IsNullOrEmpty(trimmed)) continue;
+
+                    if (string.IsNullOrEmpty(target.TaskTitle) && trimmed.StartsWith("#", StringComparison.Ordinal))
+                    {
+                        target.TaskTitle = trimmed.TrimStart('#', ' ', '\t');
+                        continue;
+                    }
+
+                    var m = CheckboxRegex.Match(line);
+                    if (!m.Success) continue;
+
+                    total++;
+                    char mark = m.Groups[1].Value[0];
+                    string itemText = m.Groups[2].Value.Trim();
+                    if (mark == 'x' || mark == 'X')
+                    {
+                        done++;
+                    }
+                    else if (mark == '/')
+                    {
+                        target.HasInProgressStep = true;
+                        inProgress = itemText;
+                    }
+                    else if (string.IsNullOrEmpty(firstPending))
+                    {
+                        firstPending = itemText;
+                    }
+                }
+            }
+
+            if (total > 0)
+            {
+                target.CompletedSteps = done;
+                target.TotalSteps = total;
+                if (!string.IsNullOrEmpty(inProgress))
+                    target.CurrentAction = inProgress;
+                else if (done < total && !string.IsNullOrEmpty(firstPending))
+                    target.CurrentAction = firstPending;
+                else if (done == total)
+                    target.CurrentAction = "Tarea completada (" + done + "/" + total + ")";
+            }
+        }
+
+        public static void ParseTranscriptTail(string tail, out string focus, out int completed, out int total, out bool hasInProgress)
+        {
+            var bc = new BrainCache();
+            ParseTranscriptTail(tail, bc);
+            focus = bc.CurrentAction;
+            completed = bc.CompletedSteps;
+            total = bc.TotalSteps;
+            hasInProgress = bc.HasInProgressStep;
+        }
+
+        private static void ParseTranscriptTail(string tail, BrainCache target)
+        {
+            if (string.IsNullOrEmpty(tail)) return;
+            string[] lines = tail.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+            string latestFocus = "";
+            string latestStepTitle = "";
+            string latestToolAction = "";
+            int stepsDone = 0;
+            int stepsTotal = 0;
+            bool stepsInProgress = false;
+
+            // Scan from newest line backward
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length < 2 || line[0] != '{') continue;
+
+                // Quick string filter before full JSON parse (keeps parsing super fast)
+                bool hasSteps = line.IndexOf("update_steps", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasFocus = line.IndexOf("update_focus", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasToolAction = line.IndexOf("toolAction", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || line.IndexOf("task_boundary", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!hasSteps && !hasFocus && !hasToolAction)
+                    continue;
+
+                try
+                {
+                    var obj = Json.Parse(line) as Dictionary<string, object>;
+                    if (obj == null) continue;
+
+                    if (stepsTotal == 0 && hasSteps)
+                    {
+                        ExtractStepsFromJsonTree(obj, out stepsDone, out stepsTotal, out latestStepTitle, out stepsInProgress);
+                    }
+                    if (string.IsNullOrEmpty(latestFocus) && hasFocus)
+                    {
+                        latestFocus = FindStringByKey(obj, "focus", 0) ?? "";
+                    }
+                    if (string.IsNullOrEmpty(latestToolAction) && hasToolAction)
+                    {
+                        latestToolAction = FindStringByKey(obj, "TaskStatus", 0)
+                                           ?? FindStringByKey(obj, "toolAction", 0)
+                                           ?? "";
+                    }
+                }
+                catch { }
+
+                if (stepsTotal > 0 && !string.IsNullOrEmpty(latestFocus))
+                    break;
+            }
+
+            if (stepsTotal > 0)
+            {
+                target.CompletedSteps = stepsDone;
+                target.TotalSteps = stepsTotal;
+                target.HasInProgressStep = stepsInProgress;
+            }
+
+            string bestAction = FirstNonEmpty(latestFocus, latestStepTitle, latestToolAction);
+            if (!string.IsNullOrEmpty(bestAction))
+                target.CurrentAction = bestAction;
+        }
+
+        private static bool ExtractStepsFromJsonTree(object node, out int done, out int total, out string activeTitle, out bool hasInProgress)
+        {
+            done = 0;
+            total = 0;
+            activeTitle = "";
+            hasInProgress = false;
+
+            var dict = node as Dictionary<string, object>;
+            if (dict != null)
+            {
+                object stepsObj;
+                if (dict.TryGetValue("steps", out stepsObj) && stepsObj is List<object>)
+                {
+                    var list = (List<object>)stepsObj;
+                    int d = 0, t = 0;
+                    string act = "";
+                    bool inProg = false;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i] as Dictionary<string, object>;
+                        if (item == null) continue;
+                        object titleObj, statusObj;
+                        item.TryGetValue("title", out titleObj);
+                        item.TryGetValue("status", out statusObj);
+                        string title = titleObj as string ?? "";
+                        string st = statusObj as string ?? "";
+                        if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(st)) continue;
+                        t++;
+                        if (string.Equals(st, "done", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(st, "completed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            d++;
+                        }
+                        else if (string.Equals(st, "in_progress", StringComparison.OrdinalIgnoreCase))
+                        {
+                            inProg = true;
+                            if (string.IsNullOrEmpty(act)) act = title;
+                        }
+                    }
+                    if (t > 0)
+                    {
+                        done = d;
+                        total = t;
+                        activeTitle = act;
+                        hasInProgress = inProg;
+                        return true;
+                    }
+                }
+
+                foreach (var val in dict.Values)
+                {
+                    if (val is Dictionary<string, object> || val is List<object>)
+                    {
+                        if (ExtractStepsFromJsonTree(val, out done, out total, out activeTitle, out hasInProgress))
+                            return true;
+                    }
+                }
+            }
+            else if (node is List<object>)
+            {
+                var list = (List<object>)node;
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    if (ExtractStepsFromJsonTree(list[i], out done, out total, out activeTitle, out hasInProgress))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string FindStringByKey(object node, string targetKey, int depth)
+        {
+            if (depth > 6 || node == null) return null;
+            var dict = node as Dictionary<string, object>;
+            if (dict != null)
+            {
+                object v;
+                if (dict.TryGetValue(targetKey, out v) && v is string && !string.IsNullOrWhiteSpace((string)v))
+                    return ((string)v).Trim();
+                foreach (var val in dict.Values)
+                {
+                    if (val is Dictionary<string, object> || val is List<object>)
+                    {
+                        string found = FindStringByKey(val, targetKey, depth + 1);
+                        if (!string.IsNullOrEmpty(found)) return found;
+                    }
+                }
+            }
+            else if (node is List<object>)
+            {
+                var list = (List<object>)node;
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    string found = FindStringByKey(list[i], targetKey, depth + 1);
+                    if (!string.IsNullOrEmpty(found)) return found;
+                }
+            }
+            return null;
+        }
+
+        // =========================================================================
+        // 2) Per-conversation SQLite quick inspect (steps count + latest step)
+        // =========================================================================
+
+        private DbQuickCache ReadDbQuickCached(CandidateDb c)
+        {
+            lock (_cacheLock)
+            {
+                DbQuickCache cached;
+                if (_dbQuickCache.TryGetValue(c.Db.Path, out cached) &&
+                    cached.DbSize == c.DbSize && cached.DbMtimeUtc == c.DbMtimeUtc &&
+                    cached.WalSize == c.WalSize && cached.WalMtimeUtc == c.WalMtimeUtc)
+                {
+                    return cached;
+                }
+            }
+
+            var fresh = new DbQuickCache
+            {
+                DbSize = c.DbSize,
+                DbMtimeUtc = c.DbMtimeUtc,
+                WalSize = c.WalSize,
+                WalMtimeUtc = c.WalMtimeUtc,
+            };
+
+            try
+            {
+                WithReadOnlySqlite(c.Db.Path, conn =>
+                {
+                    // Check steps table
+                    bool hasSteps = TableExists(conn, "steps");
+                    if (hasSteps)
+                    {
+                        using (var st = conn.Prepare("SELECT COUNT(*) FROM steps"))
+                        {
+                            if (st.Step())
+                                fresh.StepCount = (int)Math.Min(int.MaxValue, Math.Max(0, st.GetInt64(0)));
+                        }
+
+                        // Inspect latest step blob if 'data' column exists
+                        if (ColumnExists(conn, "steps", "data"))
+                        {
+                            using (var st = conn.Prepare("SELECT data FROM steps WHERE data IS NOT NULL ORDER BY idx DESC LIMIT 3"))
+                            {
+                                while (st.Step())
+                                {
+                                    byte[] blob = st.GetBlob(0);
+                                    if (blob != null && blob.Length > 0)
+                                        InspectStepBlob(blob, fresh);
+                                }
+                            }
+                        }
+                    }
+
+                    // Extract workspace URI hint from trajectory_metadata_blob if present
+                    if (string.IsNullOrEmpty(fresh.ProjectName) && TableExists(conn, "trajectory_metadata_blob"))
+                    {
+                        using (var st = conn.Prepare("SELECT data FROM trajectory_metadata_blob LIMIT 1"))
+                        {
+                            if (st.Step())
+                            {
+                                byte[] blob = st.GetBlob(0);
+                                if (blob != null && blob.Length > 0)
+                                {
+                                    string uri = ExtractFirstFileUri(blob);
+                                    if (!string.IsNullOrEmpty(uri))
+                                        fresh.ProjectName = ProjectNameFromUri(uri);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            catch
+            {
+                // Ignore transient lock/corrupt DB during quick activity probe.
+            }
+
+            lock (_cacheLock)
+            {
+                _dbQuickCache[c.Db.Path] = fresh;
+            }
+            return fresh;
+        }
+
+        private static void InspectStepBlob(byte[] blob, DbQuickCache target)
+        {
+            List<ProtoField> fields;
+            if (!TryDecodeProtoFields(blob, out fields))
+                return;
+
+            // StepWrapper.F93 = TaskBoundaryResponse { 1=mode, 2=task_status, 3=task_summary, 4=task_name }
+            byte[] tbBytes = GetFieldBytes(fields, 93);
+            if (tbBytes != null)
+            {
+                List<ProtoField> tb;
+                if (TryDecodeProtoFields(tbBytes, out tb))
+                {
+                    string taskName = GetFieldText(tb, 4);
+                    string taskStatus = GetFieldText(tb, 2);
+                    string mode = GetFieldText(tb, 1);
+                    if (string.IsNullOrEmpty(target.TaskTitle) && !string.IsNullOrEmpty(taskName))
+                        target.TaskTitle = taskName;
+                    if (string.IsNullOrEmpty(target.CurrentAction))
+                        target.CurrentAction = FirstNonEmpty(taskStatus, mode);
+                }
+            }
+
+            // StepWrapper.F5 = TrajectoryStep { 4 = ToolCall { 2=tool_name, 3=arguments_json } }
+            byte[] stepContent = GetFieldBytes(fields, 5);
+            if (stepContent != null)
+            {
+                List<ProtoField> sc;
+                if (TryDecodeProtoFields(stepContent, out sc))
+                {
+                    byte[] tcBytes = GetFieldBytes(sc, 4);
+                    if (tcBytes != null)
+                    {
+                        List<ProtoField> tc;
+                        if (TryDecodeProtoFields(tcBytes, out tc))
+                        {
+                            string toolName = GetFieldText(tc, 2);
+                            string argsJson = GetFieldText(tc, 3);
+                            if (!string.IsNullOrEmpty(argsJson) && argsJson[0] == '{')
+                            {
+                                try
+                                {
+                                    var argsObj = Json.Parse(argsJson) as Dictionary<string, object>;
+                                    if (argsObj != null)
+                                    {
+                                        if (target.TotalSteps == 0 && string.Equals(toolName, "update_steps", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            int d, t; string act; bool inP;
+                                            if (ExtractStepsFromJsonTree(argsObj, out d, out t, out act, out inP))
+                                            {
+                                                target.CompletedSteps = d;
+                                                target.TotalSteps = t;
+                                                if (string.IsNullOrEmpty(target.CurrentAction) && !string.IsNullOrEmpty(act))
+                                                    target.CurrentAction = act;
+                                            }
+                                        }
+                                        if (string.IsNullOrEmpty(target.CurrentAction))
+                                        {
+                                            string focus = FindStringByKey(argsObj, "focus", 0)
+                                                           ?? FindStringByKey(argsObj, "TaskStatus", 0)
+                                                           ?? FindStringByKey(argsObj, "toolAction", 0);
+                                            if (!string.IsNullOrEmpty(focus))
+                                                target.CurrentAction = focus;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (string.IsNullOrEmpty(target.CurrentAction) && !string.IsNullOrEmpty(toolName))
+                            {
+                                target.CurrentAction = FriendlyToolAction(toolName);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // =========================================================================
+        // 3) Optional Antigravity IDE state.vscdb trajectorySummaries reader
+        // =========================================================================
+
+        private Dictionary<string, SummaryMeta> LoadIdeSummaries()
+        {
+            if (string.IsNullOrEmpty(_appDataDir))
+                return _vscdbSummaries;
+
+            string vscdbPath = Path.Combine(_appDataDir, "Antigravity", "User", "globalStorage", "state.vscdb");
+            long size;
+            DateTime mtime;
+            if (!TryStatSingle(vscdbPath, out size, out mtime) || size <= 0)
+                return _vscdbSummaries;
+
+            lock (_cacheLock)
+            {
+                if (size == _vscdbSize && mtime == _vscdbMtimeUtc)
+                    return _vscdbSummaries;
+            }
+
+            var parsed = new Dictionary<string, SummaryMeta>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                WithReadOnlySqlite(vscdbPath, conn =>
+                {
+                    if (!TableExists(conn, "ItemTable")) return;
+                    using (var st = conn.Prepare("SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries' LIMIT 1"))
+                    {
+                        if (st.Step())
+                        {
+                            string b64 = st.GetText(0);
+                            if (!string.IsNullOrEmpty(b64))
+                            {
+                                ParseUnifiedStateSyncBase64(b64, parsed);
+                            }
+                        }
+                    }
+                });
+            }
+            catch
+            {
+                // Ignore if IDE DB unavailable or schema changed.
+            }
+
+            lock (_cacheLock)
+            {
+                _vscdbSize = size;
+                _vscdbMtimeUtc = mtime;
+                _vscdbSummaries = parsed;
+            }
+            return parsed;
+        }
+
+        internal static void ParseUnifiedStateSyncBase64(string base64, Dictionary<string, SummaryMeta> target)
+        {
+            byte[] raw;
+            try { raw = Convert.FromBase64String(base64.Trim()); }
+            catch { return; }
+
+            List<ProtoField> rootFields;
+            if (!TryDecodeProtoFields(raw, out rootFields))
+                return;
+
+            for (int i = 0; i < rootFields.Count; i++)
+            {
+                if (rootFields[i].Number != 1 || rootFields[i].Bytes == null)
+                    continue;
+                List<ProtoField> entryFields;
+                if (!TryDecodeProtoFields(rootFields[i].Bytes, out entryFields))
+                    continue;
+
+                string uuid = GetFieldText(entryFields, 1);
+                byte[] wrapperBytes = GetFieldBytes(entryFields, 2);
+                if (string.IsNullOrEmpty(uuid) || wrapperBytes == null)
+                    continue;
+
+                List<ProtoField> wrapperFields;
+                if (!TryDecodeProtoFields(wrapperBytes, out wrapperFields))
+                    continue;
+                string payloadB64 = GetFieldText(wrapperFields, 1);
+                if (string.IsNullOrEmpty(payloadB64))
+                    continue;
+
+                byte[] payloadBytes;
+                try { payloadBytes = Convert.FromBase64String(payloadB64.Trim()); }
+                catch { continue; }
+
+                List<ProtoField> p;
+                if (!TryDecodeProtoFields(payloadBytes, out p))
+                    continue;
+
+                var meta = new SummaryMeta
+                {
+                    Title = GetFieldText(p, 1) ?? "",
+                    TurnCount = (int)Math.Min(int.MaxValue, GetFieldVarint(p, 2)),
+                    IsActive = GetFieldVarint(p, 5) != 0,
+                    UpdatedUtc = ParseTimestampField(GetFieldBytes(p, 7)),
+                };
+
+                // WorkspaceInfo (F9): F1 = primary_uri
+                byte[] wsBytes = GetFieldBytes(p, 9);
+                if (wsBytes != null)
+                {
+                    List<ProtoField> ws;
+                    if (TryDecodeProtoFields(wsBytes, out ws))
+                    {
+                        string uri = GetFieldText(ws, 1);
+                        if (!string.IsNullOrEmpty(uri))
+                            meta.ProjectName = ProjectNameFromUri(uri);
+                    }
+                }
+
+                // Latest/previous step blobs (F12 / F14) for TaskBoundaryResponse
+                byte[] latestStep = GetFieldBytes(p, 12) ?? GetFieldBytes(p, 14);
+                if (latestStep != null)
+                {
+                    List<ProtoField> sb;
+                    if (TryDecodeProtoFields(latestStep, out sb))
+                    {
+                        byte[] sw = GetFieldBytes(sb, 1);
+                        if (sw != null)
+                        {
+                            var probe = new DbQuickCache();
+                            InspectStepBlob(sw, probe);
+                            meta.CurrentAction = probe.CurrentAction;
+                            if (string.IsNullOrEmpty(meta.Title) && !string.IsNullOrEmpty(probe.TaskTitle))
+                                meta.Title = probe.TaskTitle;
+                        }
+                    }
+                }
+
+                target[uuid] = meta;
+            }
+        }
+
+        // =========================================================================
+        // SQLite / Protobuf / File utilities (minimal, zero external deps)
+        // =========================================================================
+
+        private static void WithReadOnlySqlite(string dbPath, Action<NativeSqlite.SqliteConnection> work)
+        {
+            try
+            {
+                using (var conn = NativeSqlite.OpenReadOnly(dbPath))
+                {
+                    work(conn);
+                }
+                return;
+            }
+            catch (SqliteException ex) when (ex.IsBusyOrLockedOrCantOpen)
+            {
+                // Copy db (+ wal if present) to temp dir and read safely
+            }
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "ag-act-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                string dstDb = Path.Combine(tmpDir, Path.GetFileName(dbPath));
+                CopyFileShared(dbPath, dstDb);
+                if (File.Exists(dbPath + "-wal"))
+                    CopyFileShared(dbPath + "-wal", dstDb + "-wal");
+                if (File.Exists(dbPath + "-shm"))
+                {
+                    try { CopyFileShared(dbPath + "-shm", dstDb + "-shm"); } catch { }
+                }
+                using (var conn = NativeSqlite.OpenReadOnly(dstDb))
+                {
+                    work(conn);
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        private static void CopyFileShared(string src, string dst)
+        {
+            using (var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var output = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                input.CopyTo(output);
+            }
+        }
+
+        private static bool TableExists(NativeSqlite.SqliteConnection conn, string tableName)
+        {
+            using (var st = conn.Prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + tableName.Replace("'", "") + "' LIMIT 1"))
+            {
+                return st.Step();
+            }
+        }
+
+        private static bool ColumnExists(NativeSqlite.SqliteConnection conn, string tableName, string colName)
+        {
+            using (var st = conn.Prepare("PRAGMA table_info('" + tableName.Replace("'", "") + "')"))
+            {
+                while (st.Step())
+                {
+                    string name = st.GetText(1);
+                    if (string.Equals(name, colName, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private struct ProtoField
+        {
+            public uint Number;
+            public ulong Varint;
+            public byte[] Bytes;
+        }
+
+        private static bool TryDecodeProtoFields(byte[] blob, out List<ProtoField> fields)
+        {
+            fields = new List<ProtoField>();
+            if (blob == null || blob.Length == 0) return false;
+            int pos = 0;
+            int len = blob.Length;
+            while (pos < len)
+            {
+                ulong tag;
+                if (!ReadVarint(blob, ref pos, out tag)) return false;
+                uint num = (uint)(tag >> 3);
+                uint wire = (uint)(tag & 7);
+                if (num == 0) return false;
+
+                switch (wire)
+                {
+                    case 0:
+                        ulong v;
+                        if (!ReadVarint(blob, ref pos, out v)) return false;
+                        fields.Add(new ProtoField { Number = num, Varint = v });
+                        break;
+                    case 1:
+                        if (pos + 8 > len) return false;
+                        pos += 8;
+                        break;
+                    case 2:
+                        ulong blen;
+                        if (!ReadVarint(blob, ref pos, out blen)) return false;
+                        if (blen > (ulong)(len - pos)) return false;
+                        int ilen = (int)blen;
+                        byte[] slice = new byte[ilen];
+                        Buffer.BlockCopy(blob, pos, slice, 0, ilen);
+                        pos += ilen;
+                        fields.Add(new ProtoField { Number = num, Bytes = slice });
+                        break;
+                    case 5:
+                        if (pos + 4 > len) return false;
+                        pos += 4;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool ReadVarint(byte[] buf, ref int pos, out ulong value)
+        {
+            value = 0;
+            for (int shift = 0; shift < 70; shift += 7)
+            {
+                if (pos >= buf.Length) return false;
+                byte b = buf[pos++];
+                value |= (ulong)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) return true;
+            }
+            return false;
+        }
+
+        private static byte[] GetFieldBytes(List<ProtoField> fields, uint number)
+        {
+            for (int i = 0; i < fields.Count; i++)
+                if (fields[i].Number == number && fields[i].Bytes != null)
+                    return fields[i].Bytes;
+            return null;
+        }
+
+        private static ulong GetFieldVarint(List<ProtoField> fields, uint number)
+        {
+            for (int i = fields.Count - 1; i >= 0; i--)
+                if (fields[i].Number == number && fields[i].Bytes == null)
+                    return fields[i].Varint;
+            return 0;
+        }
+
+        private static string GetFieldText(List<ProtoField> fields, uint number)
+        {
+            byte[] b = GetFieldBytes(fields, number);
+            if (b == null || b.Length == 0) return null;
+            try
+            {
+                string s = Encoding.UTF8.GetString(b).Trim();
+                return s.Length > 0 ? s : null;
+            }
+            catch { return null; }
+        }
+
+        private static DateTime ParseTimestampField(byte[] blob)
+        {
+            if (blob == null) return DateTime.MinValue;
+            List<ProtoField> f;
+            if (!TryDecodeProtoFields(blob, out f)) return DateTime.MinValue;
+            long sec = (long)GetFieldVarint(f, 1);
+            if (sec <= 0 || sec > 4102444800L) return DateTime.MinValue;
+            return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec);
+        }
+
+        public static string ProjectNameFromUri(string uri)
+        {
+            if (string.IsNullOrWhiteSpace(uri)) return "";
+            try
+            {
+                string unescaped = Uri.UnescapeDataString(uri.Trim());
+                if (unescaped.StartsWith("file:///", StringComparison.OrdinalIgnoreCase))
+                    unescaped = unescaped.Substring(8);
+                unescaped = unescaped.TrimEnd('/', '\\');
+                int slash = Math.Max(unescaped.LastIndexOf('/'), unescaped.LastIndexOf('\\'));
+                string last = slash >= 0 ? unescaped.Substring(slash + 1) : unescaped;
+                return string.IsNullOrWhiteSpace(last) ? "" : last.Trim();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string ExtractFirstFileUri(byte[] blob)
+        {
+            try
+            {
+                int scanLen = Math.Min(blob.Length, 16384);
+                string ascii = Encoding.UTF8.GetString(blob, 0, scanLen);
+                var m = FileUriRegex.Match(ascii);
+                return m.Success ? m.Value : "";
+            }
+            catch { return ""; }
+        }
+
+        private static string FriendlyToolAction(string toolName)
+        {
+            switch ((toolName ?? "").ToLowerInvariant())
+            {
+                case "run_command": return "Ejecutando comando en terminal…";
+                case "write_to_file":
+                case "write_file": return "Escribiendo archivo…";
+                case "replace_file_content":
+                case "multi_replace_file_content":
+                case "edit_file": return "Editando código…";
+                case "view_file":
+                case "read_file": return "Leyendo archivos del proyecto…";
+                case "google_search":
+                case "search_web": return "Investigando en la web…";
+                case "invoke_subagent": return "Ejecutando subagente…";
+                case "browser": return "Interactuando con el navegador…";
+                default: return "Herramienta: " + toolName;
+            }
+        }
+
+        private static bool TryStat(string dbPath, out long dbSize, out DateTime dbMtimeUtc, out long walSize, out DateTime walMtimeUtc)
+        {
+            walSize = 0;
+            walMtimeUtc = DateTime.MinValue;
+            if (!TryStatSingle(dbPath, out dbSize, out dbMtimeUtc))
+                return false;
+            TryStatSingle(dbPath + "-wal", out walSize, out walMtimeUtc);
+            return true;
+        }
+
+        private static bool TryStatSingle(string path, out long size, out DateTime mtimeUtc)
+        {
+            size = 0;
+            mtimeUtc = DateTime.MinValue;
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return false;
+                size = fi.Length;
+                mtimeUtc = fi.LastWriteTimeUtc;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string ReadFileShared(string path, int maxBytes)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                int toRead = (int)Math.Min(maxBytes, fs.Length);
+                byte[] buf = new byte[toRead];
+                int read = fs.Read(buf, 0, toRead);
+                return Encoding.UTF8.GetString(buf, 0, read);
+            }
+        }
+
+        private static string ReadFileTailShared(string path, int tailBytes)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long len = fs.Length;
+                long start = Math.Max(0, len - tailBytes);
+                fs.Seek(start, SeekOrigin.Begin);
+                int toRead = (int)(len - start);
+                byte[] buf = new byte[toRead];
+                int read = fs.Read(buf, 0, toRead);
+                return Encoding.UTF8.GetString(buf, 0, read);
+            }
+        }
+
+        private static string FirstNonEmpty(params string[] values)
+        {
+            for (int i = 0; i < values.Length; i++)
+                if (!string.IsNullOrWhiteSpace(values[i]))
+                    return values[i].Trim();
+            return "";
+        }
+
+        private static string ShortId(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return "local";
+            return id.Length <= 8 ? id : id.Substring(0, 8);
+        }
+
+        private static string Truncate(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Trim();
+            return s.Length <= max ? s : s.Substring(0, max - 1) + "…";
+        }
+    }
+}

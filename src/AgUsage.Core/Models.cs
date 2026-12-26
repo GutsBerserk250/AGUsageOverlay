@@ -150,9 +150,53 @@ namespace AgUsage.Core
 
     public static class AppInfo
     {
-        public const string AppVersion = "1.1.0";
+        public const string AppVersion = "1.2.0";
         public const string TestedAgyVersion = "1.5.30";
         public const string OfficialReleasesUrl = "https://antigravity.google/api/releases.json";
+    }
+
+    public enum ProjectActivityStatus
+    {
+        Idle = 0,
+        Recent = 1,
+        Running = 2,
+    }
+
+    /// <summary>Live status and task progress of a local Antigravity project/conversation.</summary>
+    public sealed class ProjectActivity
+    {
+        public string SessionId { get; set; } = "";
+        /// <summary>Workspace / project folder name, e.g. "AGUsageOverlay".</summary>
+        public string ProjectName { get; set; } = "";
+        /// <summary>Conversation or active task title.</summary>
+        public string TaskTitle { get; set; } = "";
+        /// <summary>Current in-progress step, focus summary, or latest tool/mode.</summary>
+        public string CurrentAction { get; set; } = "";
+        public string Client { get; set; } = "";
+        public string ModelDisplay { get; set; } = "";
+        public ProjectActivityStatus Status { get; set; } = ProjectActivityStatus.Idle;
+        /// <summary>Completed checklist/plan steps when known (from task.md or update_steps).</summary>
+        public int CompletedSteps { get; set; }
+        /// <summary>Total checklist/plan steps when known (0 = indeterminate live activity).</summary>
+        public int TotalSteps { get; set; }
+        /// <summary>Total recorded trajectory steps in the conversation DB.</summary>
+        public int StepCount { get; set; }
+        /// <summary>Total tokens used in this session.</summary>
+        public long SessionTokens { get; set; }
+        public DateTime LastActivityUtc { get; set; }
+
+        public bool IsRunning => Status == ProjectActivityStatus.Running;
+        public double? ProgressFraction => TotalSteps > 0
+            ? Math.Max(0.0, Math.Min(1.0, (double)CompletedSteps / TotalSteps))
+            : (double?)null;
+    }
+
+    public sealed class ActivityReport
+    {
+        /// <summary>Running projects first, then most recently active.</summary>
+        public List<ProjectActivity> Projects { get; set; } = new List<ProjectActivity>();
+        public int RunningCount { get; set; }
+        public DateTime ScannedUtc { get; set; }
     }
 
     public sealed class UpdateInfo
@@ -181,6 +225,7 @@ namespace AgUsage.Core
     {
         public QuotaSnapshot Quota { get; set; } = new QuotaSnapshot();
         public TokenReport Tokens { get; set; } = new TokenReport();
+        public ActivityReport Activity { get; set; } = new ActivityReport();
         public UpdateInfo Updates { get; set; } = new UpdateInfo();
         public bool QuotaRefreshing { get; set; }
         public bool TokensRefreshing { get; set; }
@@ -202,7 +247,9 @@ namespace AgUsage.Core
     /// <summary>Persisted user settings (%APPDATA%\AGUsageOverlay\settings.json).</summary>
     public sealed class AppSettings
     {
-        public int QuotaRefreshSeconds { get; set; } = 60;
+        public int QuotaRefreshSeconds { get; set; } = 30;
+        /// <summary>Real-time local token &amp; project activity poll interval in seconds (1..30, default 2).</summary>
+        public int RealtimePollSeconds { get; set; } = 2;
         public WeekMode WeekMode { get; set; } = WeekMode.QuotaCycle;
         public HotkeyMode Hotkey { get; set; } = HotkeyMode.PlusAny;
         /// <summary>When true the "+" keystroke is swallowed and not typed into the focused app.</summary>
@@ -219,6 +266,7 @@ namespace AgUsage.Core
         public int ScalePercent { get; set; } = 100;
         public bool ClickThrough { get; set; } = false;
         public bool Minimized { get; set; } = false;
+        public bool ShowProjectActivity { get; set; } = true;
         public bool ShowOnStartup { get; set; } = true;
         public bool StartWithWindows { get; set; } = true;
         public bool AutoCheckUpdates { get; set; } = true;

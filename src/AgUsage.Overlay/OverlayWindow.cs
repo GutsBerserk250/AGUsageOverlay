@@ -172,6 +172,9 @@ namespace AgUsage.Overlay
         public void SetState(UsageState state)
         {
             _state = state ?? new UsageState();
+            int desiredTick = (_state.Activity != null && _state.Activity.RunningCount > 0) ? 500 : 1000;
+            if (_tickTimer.Interval != desiredTick)
+                _tickTimer.Interval = desiredTick;
             _dirty = true;
             if (Visible)
             {

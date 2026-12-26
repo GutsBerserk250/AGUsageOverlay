@@ -280,12 +280,16 @@ namespace AgUsage.Tests
 
                     // Missing file => defaults
                     var def = SettingsStore.Load();
-                    Assert.Equal(60, def.QuotaRefreshSeconds);
+                    Assert.Equal(30, def.QuotaRefreshSeconds);
+                    Assert.Equal(2, def.RealtimePollSeconds);
+                    Assert.True(def.ShowProjectActivity);
 
                     // Round-trip
                     var custom = new AppSettings
                     {
                         QuotaRefreshSeconds = 120,
+                        RealtimePollSeconds = 5,
+                        ShowProjectActivity = false,
                         WeekMode = WeekMode.CalendarWeekMonday,
                         Hotkey = HotkeyMode.CtrlPlus,
                         SwallowHotkey = true,
@@ -299,6 +303,8 @@ namespace AgUsage.Tests
                     SettingsStore.Save(custom);
                     var loaded = SettingsStore.Load();
                     Assert.Equal(120, loaded.QuotaRefreshSeconds);
+                    Assert.Equal(5, loaded.RealtimePollSeconds);
+                    Assert.False(loaded.ShowProjectActivity);
                     Assert.Equal(WeekMode.CalendarWeekMonday, loaded.WeekMode);
                     Assert.Equal(HotkeyMode.CtrlPlus, loaded.Hotkey);
                     Assert.True(loaded.SwallowHotkey);
@@ -311,9 +317,10 @@ namespace AgUsage.Tests
 
                     // Out-of-range values clamped on load
                     File.WriteAllText(Path.Combine(tmp.Path, "settings.json"),
-                        "{\"QuotaRefreshSeconds\":5,\"OpacityPercent\":10,\"ScalePercent\":999,\"OverlayWidth\":1200,\"OverlayX\":-400,\"OverlayY\":-50,\"HasSavedPosition\":true,\"Minimized\":true,\"AutoCheckUpdates\":false,\"UpdateFeedUrl\":\"https://example.com/u.json\"}");
+                        "{\"QuotaRefreshSeconds\":5,\"RealtimePollSeconds\":0,\"OpacityPercent\":10,\"ScalePercent\":999,\"OverlayWidth\":1200,\"OverlayX\":-400,\"OverlayY\":-50,\"HasSavedPosition\":true,\"Minimized\":true,\"AutoCheckUpdates\":false,\"UpdateFeedUrl\":\"https://example.com/u.json\"}");
                     var clamped = SettingsStore.Load();
                     Assert.Equal(15, clamped.QuotaRefreshSeconds);
+                    Assert.Equal(1, clamped.RealtimePollSeconds);
                     Assert.Equal(40, clamped.OpacityPercent);
                     Assert.Equal(180, clamped.ScalePercent);
                     Assert.Equal(680, clamped.OverlayWidth);
@@ -327,7 +334,9 @@ namespace AgUsage.Tests
                     // Corrupt JSON => defaults (no throw)
                     File.WriteAllText(Path.Combine(tmp.Path, "settings.json"), "{corrupt!!!");
                     var fallback = SettingsStore.Load();
-                    Assert.Equal(60, fallback.QuotaRefreshSeconds);
+                    Assert.Equal(30, fallback.QuotaRefreshSeconds);
+                    Assert.Equal(2, fallback.RealtimePollSeconds);
+                    Assert.True(fallback.ShowProjectActivity);
                     Assert.Equal(92, fallback.OpacityPercent);
                 }
                 finally
