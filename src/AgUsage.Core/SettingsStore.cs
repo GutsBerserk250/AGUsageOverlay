@@ -1,0 +1,191 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace AgUsage.Core
+{
+    public static class SettingsStore
+    {
+        public static string Dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "AGUsageOverlay");
+
+        public static AppSettings Load()
+        {
+            var defaults = new AppSettings();
+            try
+            {
+                string path = Path.Combine(Dir, "settings.json");
+                if (!File.Exists(path))
+                    return defaults;
+
+                string text = File.ReadAllText(path, Encoding.UTF8);
+                var dict = Json.Parse(text) as Dictionary<string, object>;
+                if (dict == null)
+                    return defaults;
+
+                var s = new AppSettings();
+                s.QuotaRefreshSeconds = ClampInt(ReadInt(dict, "QuotaRefreshSeconds", defaults.QuotaRefreshSeconds), 15, 3600);
+                s.WeekMode = ReadEnum(dict, "WeekMode", defaults.WeekMode);
+                s.Hotkey = ReadEnum(dict, "Hotkey", defaults.Hotkey);
+                s.SwallowHotkey = ReadBool(dict, "SwallowHotkey", defaults.SwallowHotkey);
+                s.OverlayX = ReadInt(dict, "OverlayX", defaults.OverlayX);
+                s.OverlayY = ReadInt(dict, "OverlayY", defaults.OverlayY);
+                s.OpacityPercent = ClampInt(ReadInt(dict, "OpacityPercent", defaults.OpacityPercent), 40, 100);
+                s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 80, 160);
+                s.ClickThrough = ReadBool(dict, "ClickThrough", defaults.ClickThrough);
+                s.ShowOnStartup = ReadBool(dict, "ShowOnStartup", defaults.ShowOnStartup);
+                s.StartWithWindows = ReadBool(dict, "StartWithWindows", defaults.StartWithWindows);
+                s.AgyPath = ReadString(dict, "AgyPath", defaults.AgyPath) ?? "";
+                s.ShowTokenBreakdown = ReadBool(dict, "ShowTokenBreakdown", defaults.ShowTokenBreakdown);
+                s.Compact = ReadBool(dict, "Compact", defaults.Compact);
+
+                object rootsObj;
+                if (dict.TryGetValue("ExtraHistoryRoots", out rootsObj) && rootsObj is List<object>)
+                {
+                    var list = (List<object>)rootsObj;
+                    s.ExtraHistoryRoots = new List<string>();
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var rs = list[i] as string;
+                        if (!string.IsNullOrWhiteSpace(rs))
+                            s.ExtraHistoryRoots.Add(rs.Trim());
+                    }
+                }
+                else
+                {
+                    s.ExtraHistoryRoots = new List<string>();
+                }
+
+                return s;
+            }
+            catch
+            {
+                return defaults;
+            }
+        }
+
+        public static void Save(AppSettings s)
+        {
+            if (s == null)
+                return;
+
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                var dict = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "QuotaRefreshSeconds", ClampInt(s.QuotaRefreshSeconds, 15, 3600) },
+                    { "WeekMode", (int)s.WeekMode },
+                    { "Hotkey", (int)s.Hotkey },
+                    { "SwallowHotkey", s.SwallowHotkey },
+                    { "OverlayX", s.OverlayX },
+                    { "OverlayY", s.OverlayY },
+                    { "OpacityPercent", ClampInt(s.OpacityPercent, 40, 100) },
+                    { "ScalePercent", ClampInt(s.ScalePercent, 80, 160) },
+                    { "ClickThrough", s.ClickThrough },
+                    { "ShowOnStartup", s.ShowOnStartup },
+                    { "StartWithWindows", s.StartWithWindows },
+                    { "AgyPath", s.AgyPath ?? "" },
+                    { "ExtraHistoryRoots", s.ExtraHistoryRoots ?? new List<string>() },
+                    { "ShowTokenBreakdown", s.ShowTokenBreakdown },
+                    { "Compact", s.Compact },
+                };
+
+                string json = Json.Serialize(dict);
+                string targetPath = Path.Combine(Dir, "settings.json");
+                string tempPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(json);
+                    sw.Flush();
+                    fs.Flush(true);
+                }
+
+                try
+                {
+                    if (File.Exists(targetPath))
+                        File.Replace(tempPath, targetPath, null);
+                    else
+                        File.Move(tempPath, targetPath);
+                }
+                catch
+                {
+                    if (File.Exists(targetPath))
+                        File.Delete(targetPath);
+                    File.Move(tempPath, targetPath);
+                }
+            }
+            catch
+            {
+                // Never throw from SettingsStore.Save.
+            }
+        }
+
+        private static int ClampInt(int value, int min, int max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
+        private static int ReadInt(Dictionary<string, object> dict, string key, int fallback)
+        {
+            object val;
+            if (!dict.TryGetValue(key, out val) || val == null)
+                return fallback;
+            if (val is double)
+            {
+                double d = (double)val;
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < int.MinValue || d > int.MaxValue)
+                    return fallback;
+                return (int)Math.Round(d);
+            }
+            return fallback;
+        }
+
+        private static bool ReadBool(Dictionary<string, object> dict, string key, bool fallback)
+        {
+            object val;
+            if (!dict.TryGetValue(key, out val) || val == null)
+                return fallback;
+            if (val is bool)
+                return (bool)val;
+            return fallback;
+        }
+
+        private static string ReadString(Dictionary<string, object> dict, string key, string fallback)
+        {
+            object val;
+            if (!dict.TryGetValue(key, out val) || val == null)
+                return fallback;
+            var s = val as string;
+            return s != null ? s : fallback;
+        }
+
+        private static T ReadEnum<T>(Dictionary<string, object> dict, string key, T fallback) where T : struct
+        {
+            object val;
+            if (!dict.TryGetValue(key, out val) || val == null)
+                return fallback;
+
+            if (val is double)
+            {
+                int iv = (int)Math.Round((double)val);
+                if (Enum.IsDefined(typeof(T), iv))
+                    return (T)Enum.ToObject(typeof(T), iv);
+            }
+            else if (val is string)
+            {
+                T parsed;
+                if (Enum.TryParse((string)val, true, out parsed) && Enum.IsDefined(typeof(T), parsed))
+                    return parsed;
+            }
+            return fallback;
+        }
+    }
+}
