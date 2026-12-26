@@ -33,11 +33,19 @@ namespace AgUsage.Core
                 s.SwallowHotkey = ReadBool(dict, "SwallowHotkey", defaults.SwallowHotkey);
                 s.OverlayX = ReadInt(dict, "OverlayX", defaults.OverlayX);
                 s.OverlayY = ReadInt(dict, "OverlayY", defaults.OverlayY);
+                s.HasSavedPosition = dict.ContainsKey("HasSavedPosition")
+                    ? ReadBool(dict, "HasSavedPosition", false)
+                    : (s.OverlayX >= 0 && s.OverlayY >= 0);
+                int rawWidth = ReadInt(dict, "OverlayWidth", defaults.OverlayWidth);
+                s.OverlayWidth = rawWidth <= 0 ? 0 : ClampInt(rawWidth, 260, 680);
                 s.OpacityPercent = ClampInt(ReadInt(dict, "OpacityPercent", defaults.OpacityPercent), 40, 100);
-                s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 80, 160);
+                s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 75, 180);
                 s.ClickThrough = ReadBool(dict, "ClickThrough", defaults.ClickThrough);
+                s.Minimized = ReadBool(dict, "Minimized", defaults.Minimized);
                 s.ShowOnStartup = ReadBool(dict, "ShowOnStartup", defaults.ShowOnStartup);
                 s.StartWithWindows = ReadBool(dict, "StartWithWindows", defaults.StartWithWindows);
+                s.AutoCheckUpdates = ReadBool(dict, "AutoCheckUpdates", defaults.AutoCheckUpdates);
+                s.UpdateFeedUrl = ReadString(dict, "UpdateFeedUrl", defaults.UpdateFeedUrl) ?? "";
                 s.AgyPath = ReadString(dict, "AgyPath", defaults.AgyPath) ?? "";
                 s.ShowTokenBreakdown = ReadBool(dict, "ShowTokenBreakdown", defaults.ShowTokenBreakdown);
                 s.Compact = ReadBool(dict, "Compact", defaults.Compact);
@@ -75,6 +83,7 @@ namespace AgUsage.Core
             try
             {
                 Directory.CreateDirectory(Dir);
+                int clampedWidth = s.OverlayWidth <= 0 ? 0 : ClampInt(s.OverlayWidth, 260, 680);
                 var dict = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "QuotaRefreshSeconds", ClampInt(s.QuotaRefreshSeconds, 15, 3600) },
@@ -83,11 +92,16 @@ namespace AgUsage.Core
                     { "SwallowHotkey", s.SwallowHotkey },
                     { "OverlayX", s.OverlayX },
                     { "OverlayY", s.OverlayY },
+                    { "HasSavedPosition", s.HasSavedPosition },
+                    { "OverlayWidth", clampedWidth },
                     { "OpacityPercent", ClampInt(s.OpacityPercent, 40, 100) },
-                    { "ScalePercent", ClampInt(s.ScalePercent, 80, 160) },
+                    { "ScalePercent", ClampInt(s.ScalePercent, 75, 180) },
                     { "ClickThrough", s.ClickThrough },
+                    { "Minimized", s.Minimized },
                     { "ShowOnStartup", s.ShowOnStartup },
                     { "StartWithWindows", s.StartWithWindows },
+                    { "AutoCheckUpdates", s.AutoCheckUpdates },
+                    { "UpdateFeedUrl", s.UpdateFeedUrl ?? "" },
                     { "AgyPath", s.AgyPath ?? "" },
                     { "ExtraHistoryRoots", s.ExtraHistoryRoots ?? new List<string>() },
                     { "ShowTokenBreakdown", s.ShowTokenBreakdown },

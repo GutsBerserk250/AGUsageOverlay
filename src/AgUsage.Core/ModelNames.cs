@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Text;
 
 namespace AgUsage.Core
@@ -10,6 +11,72 @@ namespace AgUsage.Core
         internal const string DefaultModel = "gemini-internal-model";
         private const string UnresolvedPlaceholderPrefix = "model_placeholder_m";
         private const string UnresolvedIdPrefix = "antigravity-model-";
+
+        private static readonly object AliasLock = new object();
+        private static Dictionary<string, string> _dynamicAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static bool _diskAliasesLoaded;
+
+        public static void LoadDynamicAliases(IDictionary<string, string> aliases)
+        {
+            var next = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (aliases != null)
+            {
+                foreach (var kv in aliases)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                        next[kv.Key.Trim()] = kv.Value.Trim();
+                }
+            }
+            lock (AliasLock)
+            {
+                _dynamicAliases = next;
+                _diskAliasesLoaded = true;
+            }
+        }
+
+        public static void EnsureDiskAliasesLoaded()
+        {
+            lock (AliasLock)
+            {
+                if (_diskAliasesLoaded)
+                    return;
+                _diskAliasesLoaded = true;
+            }
+            try
+            {
+                string path = Path.Combine(SettingsStore.Dir, "model_aliases.json");
+                if (!File.Exists(path))
+                    return;
+                string text = File.ReadAllText(path, Encoding.UTF8);
+                var dict = Json.Parse(text) as Dictionary<string, object>;
+                if (dict == null)
+                    return;
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in dict)
+                {
+                    var s = kv.Value as string;
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(s))
+                        map[kv.Key.Trim()] = s.Trim();
+                }
+                lock (AliasLock)
+                {
+                    _dynamicAliases = map;
+                }
+            }
+            catch
+            {
+                // Ignore corrupt or missing optional alias file.
+            }
+        }
+
+        private static bool TryGetDynamicAlias(string key, out string mapped)
+        {
+            EnsureDiskAliasesLoaded();
+            lock (AliasLock)
+            {
+                return _dynamicAliases.TryGetValue(key, out mapped);
+            }
+        }
 
         private static readonly string[] GeminiFlashEffortFamilies =
         {
@@ -68,6 +135,7 @@ namespace AgUsage.Core
                 { "gemini-1.5-flash", "Gemini 1.5 Flash" },
                 { "gemini-1.5-pro", "Gemini 1.5 Pro" },
                 { "claude-opus-5-5", "Claude Opus 5.5" },
+                { "claude-sonnet-5-5", "Claude Sonnet 5.5" },
                 { "claude-opus-4-6", "Claude Opus 4.6" },
                 { "claude-sonnet-4-6", "Claude Sonnet 4.6" },
                 { "claude-4.5-sonnet", "Claude 4.5 Sonnet" },
@@ -232,7 +300,12 @@ namespace AgUsage.Core
                 case "claude 3.5 haiku": return "claude-3-5-haiku";
                 case "claude 3 opus": return "claude-3-opus";
                 default:
+                    string dyn;
+                    if (TryGetDynamicAlias(baseStr, out dyn) || TryGetDynamicAlias(trimmed, out dyn))
+                        return dyn;
                     string converted = baseStr.Replace(' ', '-');
+                    if (TryGetDynamicAlias(converted, out dyn))
+                        return dyn;
                     if (converted.StartsWith("gemini-", StringComparison.Ordinal) ||
                         converted.StartsWith("claude-", StringComparison.Ordinal) ||
                         converted.StartsWith("gpt-", StringComparison.Ordinal))

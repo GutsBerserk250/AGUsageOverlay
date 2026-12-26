@@ -150,13 +150,17 @@ namespace AgUsage.Tests
                     Assert.True(stateChanges >= 2);
                     Assert.Equal(1, fetchCount);
 
-                    // Calling RefreshNow immediately respects 15s min quota spacing (still 1 fetch)
-                    // while still raising StateChanged from token rescan.
+                    // NotifyOverlayShown right after Start respects cooldown (still 1 fetch).
+                    engine.NotifyOverlayShown();
+                    await Task.Delay(250);
+                    Assert.Equal(1, fetchCount);
+
+                    // Manual RefreshNow forces an immediate refresh (2nd fetch) and raises StateChanged.
                     int before = stateChanges;
                     engine.RefreshNow();
                     await Task.Delay(500);
                     Assert.True(stateChanges > before);
-                    Assert.Equal(1, fetchCount);
+                    Assert.Equal(2, fetchCount);
                 }
             }
         }

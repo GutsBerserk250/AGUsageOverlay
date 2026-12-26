@@ -15,36 +15,63 @@ namespace AgUsage.Overlay
         private readonly Icon _icon;
         private readonly AppSettings _settings;
         private readonly Action _onToggleOverlay;
+        private readonly Action _onToggleMinimize;
         private readonly Func<bool> _isOverlayVisible;
         private readonly Action _onRefreshNow;
+        private readonly Action _onCheckUpdatesNow;
+        private readonly Action _onOpenUpdateDialog;
+        private readonly Action _onInstallLocalUpdate;
+        private readonly Action _onConfigureUpdateFeed;
+        private readonly Action _onUpdateAgyCli;
+        private readonly Action<bool> _onSuspendTopMost;
         private readonly Action _onSettingsChanged;
         private readonly Action _onExit;
 
         private ToolStripMenuItem _toggleItem;
+        private ToolStripMenuItem _minimizeItem;
         private ToolStripMenuItem _swallowItem;
         private ToolStripMenuItem _clickThroughItem;
         private ToolStripMenuItem _breakdownItem;
         private ToolStripMenuItem _compactItem;
         private ToolStripMenuItem _autoStartItem;
+        private ToolStripMenuItem _autoUpdateItem;
+        private ToolStripMenuItem _updateStatusItem;
         private ToolStripMenuItem _intervalMenu;
         private ToolStripMenuItem _weekMenu;
         private ToolStripMenuItem _hotkeyMenu;
         private ToolStripMenuItem _opacityMenu;
         private ToolStripMenuItem _scaleMenu;
+        private ToolStripMenuItem _updatesMenu;
         private ToolStripMenuItem _agyPathItem;
+
+        private UpdateInfo _latestUpdates = new UpdateInfo();
 
         public TrayController(
             AppSettings settings,
             Func<bool> isOverlayVisible,
             Action onToggleOverlay,
+            Action onToggleMinimize,
             Action onRefreshNow,
+            Action onCheckUpdatesNow,
+            Action onOpenUpdateDialog,
+            Action onInstallLocalUpdate,
+            Action onConfigureUpdateFeed,
+            Action onUpdateAgyCli,
+            Action<bool> onSuspendTopMost,
             Action onSettingsChanged,
             Action onExit)
         {
             _settings = settings ?? new AppSettings();
             _isOverlayVisible = isOverlayVisible;
             _onToggleOverlay = onToggleOverlay;
+            _onToggleMinimize = onToggleMinimize;
             _onRefreshNow = onRefreshNow;
+            _onCheckUpdatesNow = onCheckUpdatesNow;
+            _onOpenUpdateDialog = onOpenUpdateDialog;
+            _onInstallLocalUpdate = onInstallLocalUpdate;
+            _onConfigureUpdateFeed = onConfigureUpdateFeed;
+            _onUpdateAgyCli = onUpdateAgyCli;
+            _onSuspendTopMost = onSuspendTopMost;
             _onSettingsChanged = onSettingsChanged;
             _onExit = onExit;
 
@@ -68,20 +95,47 @@ namespace AgUsage.Overlay
         public void ShowContextMenuAt(Point screenPoint)
         {
             RefreshMenuChecks();
+            // Suspend overlay TopMost BEFORE showing the popup so the menu NEVER falls behind the overlay.
+            try { _onSuspendTopMost?.Invoke(true); } catch { }
+
             try
             {
-                // Ensure the menu dismisses cleanly when clicking outside it.
-                if (_menu.IsHandleCreated)
-                {
-                    NativeMethods.SetForegroundWindow(_menu.Handle);
-                }
+                if (!_menu.IsHandleCreated)
+                    _menu.CreateControl();
+                NativeMethods.SetForegroundWindow(_menu.Handle);
             }
             catch { }
+
             _menu.Show(screenPoint);
+            PromoteMenuTopMost(_menu);
+        }
+
+        private static void PromoteMenuTopMost(ToolStripDropDown dropDown)
+        {
+            if (dropDown == null || dropDown.IsDisposed || !dropDown.IsHandleCreated)
+                return;
+            try
+            {
+                NativeMethods.SetWindowPos(
+                    dropDown.Handle,
+                    NativeMethods.HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                NativeMethods.SetForegroundWindow(dropDown.Handle);
+            }
+            catch { }
+        }
+
+        private void WireTopMostDropDown(ToolStripMenuItem parent)
+        {
+            if (parent == null || parent.DropDown == null) return;
+            parent.DropDown.Opened += (s, _) => PromoteMenuTopMost(s as ToolStripDropDown);
         }
 
         public void UpdateTooltip(UsageState state)
         {
+            if (state != null && state.Updates != null)
+                _latestUpdates = state.Updates;
             string tip = BuildCompactTooltip(state);
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             try { _notifyIcon.Text = tip; } catch { }
@@ -133,31 +187,73 @@ namespace AgUsage.Overlay
             bool visible = _isOverlayVisible != null && _isOverlayVisible();
             string hk = OverlayRenderer.HotkeyDisplayLabel(_settings.Hotkey);
             _toggleItem.Text = (visible ? "Ocultar" : "Mostrar") + " (" + hk + ")";
+            _minimizeItem.Text = _settings.Minimized ? "Restaurar tamaño completo" : "Minimizar (mini-barra)";
 
             _swallowItem.Checked = _settings.SwallowHotkey;
             _clickThroughItem.Checked = _settings.ClickThrough;
             _breakdownItem.Checked = _settings.ShowTokenBreakdown;
             _compactItem.Checked = _settings.Compact;
             _autoStartItem.Checked = _settings.StartWithWindows;
+            _autoUpdateItem.Checked = _settings.AutoCheckUpdates;
 
-            foreach (ToolStripMenuItem item in _intervalMenu.DropDownItems)
-                item.Checked = Equals(item.Tag, _settings.QuotaRefreshSeconds);
+            foreach (ToolStripItem raw in _intervalMenu.DropDownItems)
+            {
+                var item = raw as ToolStripMenuItem;
+                if (item != null) item.Checked = Equals(item.Tag, _settings.QuotaRefreshSeconds);
+            }
 
-            foreach (ToolStripMenuItem item in _weekMenu.DropDownItems)
-                item.Checked = Equals(item.Tag, _settings.WeekMode);
+            foreach (ToolStripItem raw in _weekMenu.DropDownItems)
+            {
+                var item = raw as ToolStripMenuItem;
+                if (item != null) item.Checked = Equals(item.Tag, _settings.WeekMode);
+            }
 
-            foreach (ToolStripMenuItem item in _hotkeyMenu.DropDownItems)
-                item.Checked = Equals(item.Tag, _settings.Hotkey);
+            foreach (ToolStripItem raw in _hotkeyMenu.DropDownItems)
+            {
+                var item = raw as ToolStripMenuItem;
+                if (item != null) item.Checked = Equals(item.Tag, _settings.Hotkey);
+            }
 
-            foreach (ToolStripMenuItem item in _opacityMenu.DropDownItems)
-                item.Checked = Equals(item.Tag, _settings.OpacityPercent);
+            foreach (ToolStripItem raw in _opacityMenu.DropDownItems)
+            {
+                var item = raw as ToolStripMenuItem;
+                if (item != null) item.Checked = Equals(item.Tag, _settings.OpacityPercent);
+            }
 
-            foreach (ToolStripMenuItem item in _scaleMenu.DropDownItems)
-                item.Checked = Equals(item.Tag, _settings.ScalePercent);
+            foreach (ToolStripItem raw in _scaleMenu.DropDownItems)
+            {
+                var item = raw as ToolStripMenuItem;
+                if (item != null && item.Tag is int)
+                    item.Checked = _settings.OverlayWidth == 0 && Equals(item.Tag, _settings.ScalePercent);
+            }
+
+            string sizeSuffix = _settings.OverlayWidth > 0
+                ? " (" + _settings.OverlayWidth + " px)"
+                : " (" + _settings.ScalePercent + " %)";
+            _scaleMenu.Text = "Tamaño" + sizeSuffix;
 
             _agyPathItem.Text = string.IsNullOrWhiteSpace(_settings.AgyPath)
                 ? "Ruta de agy… (auto)"
                 : "Ruta de agy… (" + Path.GetFileName(_settings.AgyPath) + ")";
+
+            if (_latestUpdates != null && _latestUpdates.OverlayUpdateAvailable)
+            {
+                _updatesMenu.Text = "Actualizaciones (¡v" + _latestUpdates.LatestOverlayVersion + "!)";
+                _updateStatusItem.Text = "Nueva versión v" + _latestUpdates.LatestOverlayVersion + " · Ver detalles…";
+            }
+            else if (_latestUpdates != null && _latestUpdates.AgyUpdateAvailable)
+            {
+                _updatesMenu.Text = "Actualizaciones (CLI v" + _latestUpdates.LatestAgyVersion + ")";
+                _updateStatusItem.Text = "Antigravity CLI v" + _latestUpdates.LatestAgyVersion + " disponible…";
+            }
+            else
+            {
+                _updatesMenu.Text = "Actualizaciones (v" + AppInfo.AppVersion + ")";
+                string agyTag = (_latestUpdates != null && !string.IsNullOrEmpty(_latestUpdates.LocalAgyVersion))
+                    ? " · agy v" + _latestUpdates.LocalAgyVersion
+                    : "";
+                _updateStatusItem.Text = "Estado: v" + AppInfo.AppVersion + agyTag + " · Ver…";
+            }
         }
 
         private ContextMenuStrip BuildMenu()
@@ -171,13 +267,27 @@ namespace AgUsage.Overlay
                 ForeColor = DarkColorTable.MenuText,
                 Font = ResolveMenuFont()
             };
-            menu.Opening += (_, __) => RefreshMenuChecks();
+
+            menu.Opening += (_, __) =>
+            {
+                RefreshMenuChecks();
+                try { _onSuspendTopMost?.Invoke(true); } catch { }
+            };
+            menu.Opened += (s, _) => PromoteMenuTopMost(s as ToolStripDropDown);
+            menu.Closed += (_, __) =>
+            {
+                try { _onSuspendTopMost?.Invoke(false); } catch { }
+            };
 
             _toggleItem = new ToolStripMenuItem("Mostrar / Ocultar (+)", null, (_, __) => _onToggleOverlay?.Invoke())
             {
                 Font = new Font(menu.Font, FontStyle.Bold)
             };
             menu.Items.Add(_toggleItem);
+
+            _minimizeItem = new ToolStripMenuItem("Minimizar (mini-barra)", null, (_, __) => _onToggleMinimize?.Invoke());
+            menu.Items.Add(_minimizeItem);
+
             menu.Items.Add(new ToolStripMenuItem("Actualizar ahora", null, (_, __) => _onRefreshNow?.Invoke()));
             menu.Items.Add(new ToolStripSeparator());
 
@@ -187,6 +297,7 @@ namespace AgUsage.Overlay
             AddIntervalItem(_intervalMenu, "1 min", 60);
             AddIntervalItem(_intervalMenu, "2 min", 120);
             AddIntervalItem(_intervalMenu, "5 min", 300);
+            WireTopMostDropDown(_intervalMenu);
             menu.Items.Add(_intervalMenu);
 
             // Semana
@@ -194,6 +305,7 @@ namespace AgUsage.Overlay
             AddWeekItem(_weekMenu, "Ciclo de cuota", WeekMode.QuotaCycle);
             AddWeekItem(_weekMenu, "Últimos 7 días", WeekMode.Rolling7Days);
             AddWeekItem(_weekMenu, "Desde el lunes", WeekMode.CalendarWeekMonday);
+            WireTopMostDropDown(_weekMenu);
             menu.Items.Add(_weekMenu);
 
             // Tecla
@@ -202,6 +314,7 @@ namespace AgUsage.Overlay
             AddHotkeyItem(_hotkeyMenu, "+ numérico", HotkeyMode.NumpadPlus);
             AddHotkeyItem(_hotkeyMenu, "Ctrl + +", HotkeyMode.CtrlPlus);
             AddHotkeyItem(_hotkeyMenu, "Alt + +", HotkeyMode.AltPlus);
+            WireTopMostDropDown(_hotkeyMenu);
             menu.Items.Add(_hotkeyMenu);
 
             _swallowItem = new ToolStripMenuItem("Consumir tecla", null, (_, __) =>
@@ -225,20 +338,33 @@ namespace AgUsage.Overlay
                 }) { Tag = val };
                 _opacityMenu.DropDownItems.Add(it);
             }
+            WireTopMostDropDown(_opacityMenu);
             menu.Items.Add(_opacityMenu);
 
             // Tamaño
             _scaleMenu = new ToolStripMenuItem("Tamaño");
-            foreach (int sc in new[] { 90, 100, 115, 130 })
+            foreach (int sc in new[] { 85, 100, 115, 130, 150 })
             {
                 int val = sc;
                 var it = new ToolStripMenuItem(val + " %", null, (_, __) =>
                 {
                     _settings.ScalePercent = val;
+                    _settings.OverlayWidth = 0;
                     NotifyChanged();
                 }) { Tag = val };
                 _scaleMenu.DropDownItems.Add(it);
             }
+            _scaleMenu.DropDownItems.Add(new ToolStripSeparator());
+            _scaleMenu.DropDownItems.Add(new ToolStripMenuItem("Restablecer tamaño y posición", null, (_, __) =>
+            {
+                _settings.ScalePercent = 100;
+                _settings.OverlayWidth = 0;
+                _settings.HasSavedPosition = false;
+                _settings.OverlayX = -1;
+                _settings.OverlayY = -1;
+                NotifyChanged();
+            }));
+            WireTopMostDropDown(_scaleMenu);
             menu.Items.Add(_scaleMenu);
 
             _clickThroughItem = new ToolStripMenuItem("Atravesar clics", null, (_, __) =>
@@ -263,6 +389,25 @@ namespace AgUsage.Overlay
             menu.Items.Add(_compactItem);
 
             menu.Items.Add(new ToolStripSeparator());
+
+            // Actualizaciones
+            _updatesMenu = new ToolStripMenuItem("Actualizaciones (v" + AppInfo.AppVersion + ")");
+            _updateStatusItem = new ToolStripMenuItem("Ver estado y versiones…", null, (_, __) => _onOpenUpdateDialog?.Invoke());
+            _updatesMenu.DropDownItems.Add(_updateStatusItem);
+            _updatesMenu.DropDownItems.Add(new ToolStripMenuItem("Buscar actualizaciones ahora", null, (_, __) => _onCheckUpdatesNow?.Invoke()));
+            _updatesMenu.DropDownItems.Add(new ToolStripSeparator());
+            _updatesMenu.DropDownItems.Add(new ToolStripMenuItem("Instalar actualización desde archivo (.exe)…", null, (_, __) => _onInstallLocalUpdate?.Invoke()));
+            _updatesMenu.DropDownItems.Add(new ToolStripMenuItem("Actualizar Antigravity CLI (agy)…", null, (_, __) => _onUpdateAgyCli?.Invoke()));
+            _updatesMenu.DropDownItems.Add(new ToolStripMenuItem("Configurar URL de actualizaciones…", null, (_, __) => _onConfigureUpdateFeed?.Invoke()));
+            _updatesMenu.DropDownItems.Add(new ToolStripSeparator());
+            _autoUpdateItem = new ToolStripMenuItem("Buscar automáticamente", null, (_, __) =>
+            {
+                _settings.AutoCheckUpdates = !_settings.AutoCheckUpdates;
+                NotifyChanged();
+            });
+            _updatesMenu.DropDownItems.Add(_autoUpdateItem);
+            WireTopMostDropDown(_updatesMenu);
+            menu.Items.Add(_updatesMenu);
 
             _autoStartItem = new ToolStripMenuItem("Iniciar con Windows", null, (_, __) =>
             {
@@ -312,42 +457,50 @@ namespace AgUsage.Overlay
 
         private void PromptAgyPath()
         {
-            using (var dlg = new OpenFileDialog())
+            try { _onSuspendTopMost?.Invoke(true); } catch { }
+            try
             {
-                dlg.Title = "Seleccionar ejecutable agy (Antigravity CLI)";
-                dlg.Filter = "Antigravity CLI (agy.exe;agy.cmd)|agy.exe;agy.cmd|Ejecutables (*.exe;*.cmd)|*.exe;*.cmd|Todos los archivos (*.*)|*.*";
-                dlg.CheckFileExists = true;
-                if (!string.IsNullOrWhiteSpace(_settings.AgyPath))
+                using (var dlg = new OpenFileDialog())
                 {
-                    try
+                    dlg.Title = "Seleccionar ejecutable agy (Antigravity CLI)";
+                    dlg.Filter = "Antigravity CLI (agy.exe;agy.cmd)|agy.exe;agy.cmd|Ejecutables (*.exe;*.cmd)|*.exe;*.cmd|Todos los archivos (*.*)|*.*";
+                    dlg.CheckFileExists = true;
+                    if (!string.IsNullOrWhiteSpace(_settings.AgyPath))
                     {
-                        string dir = Path.GetDirectoryName(_settings.AgyPath);
-                        if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                            dlg.InitialDirectory = dir;
+                        try
+                        {
+                            string dir = Path.GetDirectoryName(_settings.AgyPath);
+                            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                                dlg.InitialDirectory = dir;
+                        }
+                        catch { }
                     }
-                    catch { }
-                }
 
-                if (dlg.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
-                {
-                    _settings.AgyPath = dlg.FileName;
-                    NotifyChanged();
-                    _onRefreshNow?.Invoke();
-                }
-                else if (!string.IsNullOrWhiteSpace(_settings.AgyPath))
-                {
-                    var res = MessageBox.Show(
-                        "¿Deseas volver a la detección automática de agy?",
-                        "AG Usage Overlay",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Question);
-                    if (res == DialogResult.Yes)
+                    if (dlg.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
                     {
-                        _settings.AgyPath = "";
+                        _settings.AgyPath = dlg.FileName;
                         NotifyChanged();
                         _onRefreshNow?.Invoke();
                     }
+                    else if (!string.IsNullOrWhiteSpace(_settings.AgyPath))
+                    {
+                        var res = MessageBox.Show(
+                            "¿Deseas volver a la detección automática de agy?",
+                            "AG Usage Overlay",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question);
+                        if (res == DialogResult.Yes)
+                        {
+                            _settings.AgyPath = "";
+                            NotifyChanged();
+                            _onRefreshNow?.Invoke();
+                        }
+                    }
                 }
+            }
+            finally
+            {
+                try { _onSuspendTopMost?.Invoke(false); } catch { }
             }
         }
 

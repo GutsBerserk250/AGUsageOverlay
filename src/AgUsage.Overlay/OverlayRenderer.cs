@@ -9,6 +9,24 @@ using AgUsage.Core;
 
 namespace AgUsage.Overlay
 {
+    public enum OverlayHoverTarget
+    {
+        None = 0,
+        Minimize,
+        Close,
+        UpdateBanner,
+    }
+
+    public sealed class OverlayRenderResult
+    {
+        public Bitmap Bitmap { get; set; }
+        public Rectangle HeaderRect { get; set; }
+        public Rectangle MinimizeRect { get; set; }
+        public Rectangle CloseRect { get; set; }
+        public Rectangle UpdateBannerRect { get; set; }
+        public Rectangle ResizeGripRect { get; set; }
+    }
+
     public static class OverlayRenderer
     {
         // Palette per CONTRACT.md
@@ -31,7 +49,9 @@ namespace AgUsage.Overlay
 
         private static readonly string CachedFontFamily = ResolveFontFamily();
 
-        private const int BaseWidth = 368;
+        public const int BaseWidth = 368;
+        public const int MinLogicalWidth = 260;
+        public const int MaxLogicalWidth = 680;
         private const int MaxVisibleModels = 8;
 
         public static Color FamilyColor(ModelFamily family)
@@ -65,16 +85,38 @@ namespace AgUsage.Overlay
 
         public static Bitmap Render(UsageState state, AppSettings settings, DateTime nowUtc, float dpiScale = 1f)
         {
+            return RenderWithLayout(state, settings, nowUtc, dpiScale, OverlayHoverTarget.None).Bitmap;
+        }
+
+        public static OverlayRenderResult RenderWithLayout(
+            UsageState state,
+            AppSettings settings,
+            DateTime nowUtc,
+            float dpiScale = 1f,
+            OverlayHoverTarget hover = OverlayHoverTarget.None)
+        {
             if (state == null) state = new UsageState();
             if (settings == null) settings = new AppSettings();
             if (dpiScale < 0.5f || dpiScale > 4f) dpiScale = 1f;
 
-            float userScale = Math.Max(80, Math.Min(160, settings.ScalePercent)) / 100f;
+            float userScale = Math.Max(75, Math.Min(180, settings.ScalePercent)) / 100f;
             float s = userScale * dpiScale;
             bool compact = settings.Compact;
 
-            int width = Math.Max(260, (int)Math.Round(BaseWidth * s));
+            int minPx = (int)Math.Round(MinLogicalWidth * dpiScale);
+            int maxPx = (int)Math.Round(MaxLogicalWidth * dpiScale);
+            int width = settings.OverlayWidth > 0
+                ? (int)Math.Round(settings.OverlayWidth * dpiScale)
+                : (int)Math.Round(BaseWidth * s);
+            width = Math.Max(minPx, Math.Min(maxPx, width));
+
+            if (settings.Minimized)
+            {
+                return RenderMinimizedPill(state, settings, nowUtc, s, width, hover);
+            }
+
             var modelRows = BuildDisplayModels(state.Tokens);
+            var hit = new LayoutHitboxes();
 
             // First pass: measure exact height
             int height;
@@ -84,12 +126,12 @@ namespace AgUsage.Overlay
                 ConfigureGraphics(mg);
                 using (var fonts = new FontPack(s))
                 {
-                    height = LayoutAndPaint(mg, width, 0, s, state, settings, nowUtc, compact, modelRows, fonts, false);
+                    height = LayoutAndPaint(mg, width, 0, s, state, settings, nowUtc, compact, modelRows, fonts, false, hover, hit);
                 }
             }
 
             int finalHeight = Math.Max(120, height);
-            // Second pass: paint crisp premultiplied ARGB bitmap for UpdateLayeredWindow
+            hit = new LayoutHitboxes();
             var bmp = new Bitmap(width, finalHeight, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(bmp))
             {
@@ -97,10 +139,155 @@ namespace AgUsage.Overlay
                 ConfigureGraphics(g);
                 using (var fonts = new FontPack(s))
                 {
-                    LayoutAndPaint(g, width, finalHeight, s, state, settings, nowUtc, compact, modelRows, fonts, true);
+                    LayoutAndPaint(g, width, finalHeight, s, state, settings, nowUtc, compact, modelRows, fonts, true, hover, hit);
                 }
             }
-            return bmp;
+
+            return new OverlayRenderResult
+            {
+                Bitmap = bmp,
+                HeaderRect = hit.HeaderRect,
+                MinimizeRect = hit.MinimizeRect,
+                CloseRect = hit.CloseRect,
+                UpdateBannerRect = hit.UpdateBannerRect,
+                ResizeGripRect = hit.ResizeGripRect,
+            };
+        }
+
+        private sealed class LayoutHitboxes
+        {
+            public Rectangle HeaderRect;
+            public Rectangle MinimizeRect;
+            public Rectangle CloseRect;
+            public Rectangle UpdateBannerRect;
+            public Rectangle ResizeGripRect;
+        }
+
+        private static OverlayRenderResult RenderMinimizedPill(
+            UsageState state,
+            AppSettings settings,
+            DateTime nowUtc,
+            float s,
+            int requestedWidth,
+            OverlayHoverTarget hover)
+        {
+            int pillH = Math.Max(32, (int)Math.Round(38f * s));
+            int width = Math.Max((int)Math.Round(250f * s), Math.Min(requestedWidth, (int)Math.Round(520f * s)));
+            var hit = new LayoutHitboxes();
+
+            var bmp = new Bitmap(width, pillH, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                ConfigureGraphics(g);
+                using (var fonts = new FontPack(s))
+                {
+                    float cornerR = Math.Min(12f * s, pillH / 2f - 1f);
+                    var bounds = new RectangleF(0.5f, 0.5f, width - 1f, pillH - 1f);
+                    DrawCardBackground(g, bounds, cornerR, s);
+
+                    float padX = 11f * s;
+                    float btnSize = 20f * s;
+                    float btnGap = 4f * s;
+                    float btnY = (pillH - btnSize) / 2f;
+
+                    // Right action buttons: [Restore] [Hide]
+                    var closeRectF = new RectangleF(width - padX - btnSize, btnY, btnSize, btnSize);
+                    var restoreRectF = new RectangleF(closeRectF.X - btnGap - btnSize, btnY, btnSize, btnSize);
+                    DrawWindowButton(g, restoreRectF, s, WindowGlyph.Restore, hover == OverlayHoverTarget.Minimize);
+                    DrawWindowButton(g, closeRectF, s, WindowGlyph.Close, hover == OverlayHoverTarget.Close);
+
+                    hit.MinimizeRect = Rectangle.Round(restoreRectF);
+                    hit.CloseRect = Rectangle.Round(closeRectF);
+                    hit.HeaderRect = new Rectangle(0, 0, Math.Max(1, hit.MinimizeRect.Left - 2), pillH);
+
+                    // Left badge
+                    float badgeSize = 18f * s;
+                    float by = (pillH - badgeSize) / 2f;
+                    DrawMiniBadge(g, padX, by, badgeSize, s);
+
+                    // Status dot
+                    Color dotColor = ResolveStatusColor(state);
+                    float dotD = 7f * s;
+                    float curX = padX + badgeSize + 8f * s;
+                    float dotY = (pillH - dotD) / 2f;
+                    DrawDot(g, Color.FromArgb(62, dotColor.R, dotColor.G, dotColor.B), curX - 2f * s, dotY - 2f * s, dotD + 4f * s);
+                    DrawDot(g, dotColor, curX, dotY, dotD);
+                    curX += dotD + 7f * s;
+
+                    // Compact summary text between status dot and buttons
+                    float availW = Math.Max(40f, restoreRectF.X - curX - 8f * s);
+                    string summary = BuildMinimizedSummary(state);
+                    var textRect = new RectangleF(curX, 0, availW, pillH);
+                    using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                    {
+                        Alignment = StringAlignment.Near,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                    })
+                    using (var br = new SolidBrush(TextPrimary))
+                    {
+                        g.DrawString(summary, fonts.SmallBold, br, textRect, sf);
+                    }
+                }
+            }
+
+            return new OverlayRenderResult
+            {
+                Bitmap = bmp,
+                HeaderRect = hit.HeaderRect,
+                MinimizeRect = hit.MinimizeRect,
+                CloseRect = hit.CloseRect,
+                UpdateBannerRect = Rectangle.Empty,
+                ResizeGripRect = Rectangle.Empty,
+            };
+        }
+
+        private static string BuildMinimizedSummary(UsageState state)
+        {
+            var parts = new List<string>();
+            if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok && state.Quota.Groups != null)
+            {
+                foreach (var grp in state.Quota.Groups)
+                {
+                    QuotaBucket wk = null;
+                    if (grp.Buckets != null)
+                    {
+                        foreach (var b in grp.Buckets)
+                        {
+                            if (b.IsWeekly && b.UsedFraction.HasValue) { wk = b; break; }
+                        }
+                    }
+                    if (wk != null)
+                    {
+                        string tag = grp.Family == ModelFamily.Gemini ? "G"
+                                   : grp.Family == ModelFamily.Claude ? "C"
+                                   : grp.Family == ModelFamily.Gpt ? "O" : "M";
+                        int usedPct = (int)Math.Round(wk.UsedFraction.Value * 100);
+                        parts.Add(tag + " " + usedPct + "%");
+                    }
+                    if (parts.Count >= 2) break;
+                }
+            }
+            if (state.Tokens != null && state.Tokens.TotalTokens > 0)
+            {
+                parts.Add(Fmt.Tokens(state.Tokens.TotalTokens));
+            }
+            if (state.Updates != null && state.Updates.OverlayUpdateAvailable)
+            {
+                parts.Add("↑v" + state.Updates.LatestOverlayVersion);
+            }
+            if (parts.Count == 0)
+                return "Antigravity · Uso semanal";
+            return string.Join(" · ", parts);
+        }
+
+        private static Color ResolveStatusColor(UsageState state)
+        {
+            if (state.QuotaRefreshing || state.TokensRefreshing) return BarAmber;
+            if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok) return BarGreen;
+            if (state.Quota != null && state.Quota.Status == QuotaStatus.Unknown) return ColorOther;
+            return BarRed;
         }
 
         private static void ConfigureGraphics(Graphics g)
@@ -124,10 +311,12 @@ namespace AgUsage.Overlay
             bool compact,
             List<ModelTokenTotals> modelRows,
             FontPack f,
-            bool paint)
+            bool paint,
+            OverlayHoverTarget hover,
+            LayoutHitboxes hit)
         {
             float padX = 16f * s;
-            float padTop = 14f * s;
+            float padTop = 13f * s;
             float padBottom = 12f * s;
             float contentW = width - padX * 2f;
             float cornerR = 14f * s;
@@ -142,14 +331,18 @@ namespace AgUsage.Overlay
 
             // ===== HEADER =====
             float headerH = (compact ? 22f : 24f) * s;
-            if (paint)
+            DrawHeader(g, padX, y, contentW, headerH, s, state, nowUtc, f, paint, hover, hit);
+            y += headerH + (compact ? 7f : 9f) * s;
+
+            // ===== OPTIONAL UPDATE NOTICE BANNER =====
+            if (state.Updates != null && state.Updates.HasAnyNotice)
             {
-                DrawHeader(g, padX, y, contentW, headerH, s, state, nowUtc, f);
+                float bannerH = MeasureAndDrawUpdateBanner(g, padX, y, contentW, s, state.Updates, f, paint, hover == OverlayHoverTarget.UpdateBanner, hit);
+                y += bannerH + (compact ? 7f : 9f) * s;
             }
-            y += headerH + (compact ? 8f : 10f) * s;
 
             if (paint) DrawDivider(g, padX, y, contentW);
-            y += (compact ? 8f : 11f) * s;
+            y += (compact ? 8f : 10f) * s;
 
             // ===== SECTION: CUOTA =====
             float secHdrH = 16f * s;
@@ -264,6 +457,7 @@ namespace AgUsage.Overlay
 
             // ===== FOOTER =====
             float footerH = 15f * s;
+            float totalHeight = y + footerH + padBottom;
             if (paint)
             {
                 string hk = "Tecla " + HotkeyDisplayLabel(settings.Hotkey) + " para ocultar";
@@ -272,19 +466,21 @@ namespace AgUsage.Overlay
                     g.DrawString(hk, f.Tiny, br, padX, y);
                 }
 
+                float rightEdge = padX + contentW;
                 if (settings.ClickThrough)
                 {
-                    DrawPill(g, "Clic pasante", padX + contentW, y - 1f * s, f.Tiny,
+                    DrawPill(g, "Clic pasante", rightEdge, y - 1f * s, f.Tiny,
                         Color.FromArgb(230, 125, 211, 252),
                         Color.FromArgb(28, 56, 189, 248),
                         Color.FromArgb(60, 56, 189, 248), s, alignRight: true);
                 }
                 else
                 {
-                    DrawRightText(g, "Arrastra · clic der.", padX + contentW, y, f.Tiny, Color.FromArgb(145, 148, 163, 184));
+                    DrawRightText(g, "Arrastra · clic der.", rightEdge - 10f * s, y, f.Tiny, Color.FromArgb(145, 148, 163, 184));
+                    DrawResizeGrip(g, width, (int)Math.Ceiling(totalHeight), s, hit);
                 }
             }
-            y += footerH + padBottom;
+            y = totalHeight;
 
             return (int)Math.Ceiling(y);
         }
@@ -363,12 +559,11 @@ namespace AgUsage.Overlay
             }
         }
 
-        private static void DrawHeader(Graphics g, float x, float y, float w, float h, float s, UsageState state, DateTime nowUtc, FontPack f)
+        private enum WindowGlyph { Minimize, Restore, Close }
+
+        private static void DrawMiniBadge(Graphics g, float x, float y, float badgeSize, float s)
         {
-            // Mini vector badge matching app icon
-            float badgeSize = 18f * s;
-            float by = y + (h - badgeSize) / 2f;
-            var badgeRect = new RectangleF(x, by, badgeSize, badgeSize);
+            var badgeRect = new RectangleF(x, y, badgeSize, badgeSize);
             using (var bp = RoundRect(badgeRect, 5f * s))
             {
                 using (var bbg = new SolidBrush(Color.FromArgb(255, 18, 26, 44)))
@@ -377,7 +572,6 @@ namespace AgUsage.Overlay
                 using (var bpen = new Pen(grad, Math.Max(1f, 1.2f * s)))
                     g.DrawPath(bpen, bp);
             }
-            // Tiny white '+'
             float cx = badgeRect.X + badgeSize / 2f;
             float cy = badgeRect.Y + badgeSize / 2f;
             float arm = 3.4f * s;
@@ -388,54 +582,203 @@ namespace AgUsage.Overlay
                 g.DrawLine(ppen, cx - arm, cy, cx + arm, cy);
                 g.DrawLine(ppen, cx, cy - arm, cx, cy + arm);
             }
+        }
 
-            // Title
-            float tx = x + badgeSize + 8f * s;
-            var titleSize = g.MeasureString("Antigravity · Uso semanal", f.Title);
-            float ty = y + (h - titleSize.Height) / 2f;
-            using (var tbr = new SolidBrush(TextPrimary))
+        private static void DrawWindowButton(Graphics g, RectangleF rect, float s, WindowGlyph glyph, bool hovered)
+        {
+            using (var path = RoundRect(rect, 5f * s))
             {
-                g.DrawString("Antigravity · Uso semanal", f.Title, tbr, tx, ty);
+                Color bg = hovered
+                    ? (glyph == WindowGlyph.Close ? Color.FromArgb(140, 239, 68, 68) : Color.FromArgb(52, 255, 255, 255))
+                    : Color.FromArgb(16, 255, 255, 255);
+                Color border = hovered
+                    ? Color.FromArgb(90, 255, 255, 255)
+                    : Color.FromArgb(26, 255, 255, 255);
+                using (var br = new SolidBrush(bg)) g.FillPath(br, path);
+                using (var pen = new Pen(border, 1f)) g.DrawPath(pen, path);
             }
 
-            // Right: status dot + relative time
-            Color dotColor;
-            string statusText;
-            if (state.QuotaRefreshing || state.TokensRefreshing)
+            float cx = rect.X + rect.Width / 2f;
+            float cy = rect.Y + rect.Height / 2f;
+            Color iconColor = hovered ? Color.White : Color.FromArgb(215, 203, 213, 225);
+            using (var pen = new Pen(iconColor, Math.Max(1.2f, 1.4f * s)))
             {
-                dotColor = BarAmber;
-                statusText = "actualizando…";
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                if (glyph == WindowGlyph.Minimize)
+                {
+                    float half = 3.6f * s;
+                    g.DrawLine(pen, cx - half, cy + 0.5f * s, cx + half, cy + 0.5f * s);
+                }
+                else if (glyph == WindowGlyph.Restore)
+                {
+                    float sz = 6.6f * s;
+                    g.DrawRectangle(pen, cx - sz / 2f, cy - sz / 2f, sz, sz);
+                }
+                else
+                {
+                    float d = 3.1f * s;
+                    g.DrawLine(pen, cx - d, cy - d, cx + d, cy + d);
+                    g.DrawLine(pen, cx + d, cy - d, cx - d, cy + d);
+                }
             }
-            else if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok)
+        }
+
+        private static void DrawResizeGrip(Graphics g, int width, int height, float s, LayoutHitboxes hit)
+        {
+            int gripPx = Math.Max(16, (int)Math.Round(18f * s));
+            hit.ResizeGripRect = new Rectangle(width - gripPx, height - gripPx, gripPx, gripPx);
+            using (var pen = new Pen(Color.FromArgb(90, 148, 163, 184), Math.Max(1f, 1.15f * s)))
             {
-                dotColor = BarGreen;
-                statusText = FormatRelative(state.UpdatedUtc, nowUtc);
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                float pad = 7.5f * s;
+                float[] offsets = { 2.8f * s, 5.8f * s, 8.8f * s };
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    float o = offsets[i];
+                    g.DrawLine(pen, width - pad - o, height - pad, width - pad, height - pad - o);
+                }
             }
-            else if (state.Quota != null && state.Quota.Status == QuotaStatus.Unknown)
+        }
+
+        private static float MeasureAndDrawUpdateBanner(
+            Graphics g,
+            float x,
+            float y,
+            float w,
+            float s,
+            UpdateInfo u,
+            FontPack f,
+            bool paint,
+            bool hovered,
+            LayoutHitboxes hit)
+        {
+            float bh = 22f * s;
+            var rect = new RectangleF(x, y, w, bh);
+            hit.UpdateBannerRect = Rectangle.Round(rect);
+
+            if (!paint) return bh;
+
+            bool isOverlayUpdate = u.OverlayUpdateAvailable;
+            Color accent = isOverlayUpdate ? ColorGemini : BarAmber;
+            string text;
+            if (isOverlayUpdate)
+                text = "↑ Nueva versión v" + u.LatestOverlayVersion + " disponible · clic para actualizar";
+            else if (u.AgyUpdateAvailable)
+                text = "↑ Antigravity CLI v" + u.LatestAgyVersion + " disponible (tienes v" + u.LocalAgyVersion + ")";
+            else
+                text = "Antigravity CLI v" + u.LatestAgyVersion + " detectado · revisa actualizaciones";
+
+            using (var path = RoundRect(rect, 6f * s))
             {
-                dotColor = ColorOther;
-                statusText = FormatRelative(state.UpdatedUtc, nowUtc);
+                using (var bg = new SolidBrush(Color.FromArgb(hovered ? 46 : 28, accent.R, accent.G, accent.B)))
+                    g.FillPath(bg, path);
+                using (var pen = new Pen(Color.FromArgb(hovered ? 140 : 88, accent.R, accent.G, accent.B), 1f))
+                    g.DrawPath(pen, path);
+            }
+
+            var textRect = new RectangleF(x + 8f * s, y, Math.Max(20f, w - 16f * s), bh);
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var br = new SolidBrush(Color.FromArgb(240, 241, 245, 249)))
+            {
+                g.DrawString(text, f.TinyBold, br, textRect, sf);
+            }
+
+            return bh;
+        }
+
+        private static void DrawHeader(
+            Graphics g,
+            float x,
+            float y,
+            float w,
+            float h,
+            float s,
+            UsageState state,
+            DateTime nowUtc,
+            FontPack f,
+            bool paint,
+            OverlayHoverTarget hover,
+            LayoutHitboxes hit)
+        {
+            float right = x + w;
+            float btnSize = 19f * s;
+            float btnGap = 4f * s;
+            float btnY = y + (h - btnSize) / 2f;
+
+            var closeRectF = new RectangleF(right - btnSize, btnY, btnSize, btnSize);
+            var minRectF = new RectangleF(closeRectF.X - btnGap - btnSize, btnY, btnSize, btnSize);
+
+            hit.CloseRect = Rectangle.Round(closeRectF);
+            hit.MinimizeRect = Rectangle.Round(minRectF);
+            hit.HeaderRect = new Rectangle((int)Math.Floor(x), (int)Math.Floor(y - 4f * s), Math.Max(1, hit.MinimizeRect.Left - (int)Math.Floor(x) - 2), (int)Math.Ceiling(h + 8f * s));
+
+            if (!paint) return;
+
+            // Mini vector badge matching app icon
+            float badgeSize = 18f * s;
+            float by = y + (h - badgeSize) / 2f;
+            DrawMiniBadge(g, x, by, badgeSize, s);
+
+            // Right buttons: [−] [×]
+            DrawWindowButton(g, minRectF, s, WindowGlyph.Minimize, hover == OverlayHoverTarget.Minimize);
+            DrawWindowButton(g, closeRectF, s, WindowGlyph.Close, hover == OverlayHoverTarget.Close);
+
+            // Status dot + compact relative time to the left of buttons
+            Color dotColor = ResolveStatusColor(state);
+            string statusText = (state.QuotaRefreshing || state.TokensRefreshing)
+                ? "actualizando…"
+                : FormatRelative(state.UpdatedUtc, nowUtc);
+
+            float statusRight = minRectF.X - 8f * s;
+            var stSize = g.MeasureString(statusText, f.Tiny);
+            float dotD = 7.5f * s;
+            float statusBlockW = dotD + 5f * s + stSize.Width;
+
+            // Hide text label if very narrow, keep dot visible
+            bool showStatusText = w >= 285f * s;
+            float leftLimit = statusRight - (showStatusText ? statusBlockW : dotD) - 8f * s;
+
+            if (showStatusText)
+            {
+                float sty = y + (h - stSize.Height) / 2f;
+                using (var sbr = new SolidBrush(TextMuted))
+                    g.DrawString(statusText, f.Tiny, sbr, statusRight - stSize.Width, sty);
+
+                float dotX = statusRight - stSize.Width - dotD - 5f * s;
+                float dotY = y + (h - dotD) / 2f;
+                DrawDot(g, Color.FromArgb(62, dotColor.R, dotColor.G, dotColor.B), dotX - 2.2f * s, dotY - 2.2f * s, dotD + 4.4f * s);
+                DrawDot(g, dotColor, dotX, dotY, dotD);
             }
             else
             {
-                dotColor = BarRed;
-                statusText = FormatRelative(state.UpdatedUtc, nowUtc);
+                float dotX = statusRight - dotD;
+                float dotY = y + (h - dotD) / 2f;
+                DrawDot(g, Color.FromArgb(62, dotColor.R, dotColor.G, dotColor.B), dotX - 2.2f * s, dotY - 2.2f * s, dotD + 4.4f * s);
+                DrawDot(g, dotColor, dotX, dotY, dotD);
             }
 
-            float right = x + w;
-            var stSize = g.MeasureString(statusText, f.Tiny);
-            float sty = y + (h - stSize.Height) / 2f;
-            using (var sbr = new SolidBrush(TextMuted))
+            // Clipped title (never collides with status or buttons)
+            float tx = x + badgeSize + 7f * s;
+            float titleAvailW = Math.Max(30f, leftLimit - tx);
+            string titleStr = w < 260f * s ? "Antigravity" : "Antigravity · Uso semanal";
+            var titleRect = new RectangleF(tx, y, titleAvailW, h);
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
             {
-                g.DrawString(statusText, f.Tiny, sbr, right - stSize.Width, sty);
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var tbr = new SolidBrush(TextPrimary))
+            {
+                g.DrawString(titleStr, f.Title, tbr, titleRect, sf);
             }
-
-            float dotD = 8f * s;
-            float dotX = right - stSize.Width - dotD - 5.5f * s;
-            float dotY = y + (h - dotD) / 2f;
-            // Subtle halo
-            DrawDot(g, Color.FromArgb(62, dotColor.R, dotColor.G, dotColor.B), dotX - 2.5f * s, dotY - 2.5f * s, dotD + 5f * s);
-            DrawDot(g, dotColor, dotX, dotY, dotD);
         }
 
         private static float MeasureAndDrawQuotaGroup(

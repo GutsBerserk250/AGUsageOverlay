@@ -43,6 +43,7 @@ namespace AgUsage.Core
         private DateTime _lastQuotaAttemptUtc = DateTime.MinValue;
         private QuotaSnapshot _latestQuota = new QuotaSnapshot();
         private TokenReport _latestTokens = new TokenReport();
+        private UpdateInfo _latestUpdates = new UpdateInfo();
         private UsageState _current = new UsageState();
 
         public event Action<UsageState> StateChanged;
@@ -195,16 +196,19 @@ namespace AgUsage.Core
             return seconds * 1000;
         }
 
-        private void TriggerQuotaRefresh(bool ignoreOverlayThreshold)
+        private void TriggerQuotaRefresh(bool force)
         {
             if (_disposed != 0)
                 return;
 
             DateTime now = DateTime.UtcNow;
-            lock (_stateLock)
+            if (!force)
             {
-                if (_lastQuotaAttemptUtc != DateTime.MinValue && (now - _lastQuotaAttemptUtc) < MinQuotaSpacing)
-                    return;
+                lock (_stateLock)
+                {
+                    if (_lastQuotaAttemptUtc != DateTime.MinValue && (now - _lastQuotaAttemptUtc) < MinQuotaSpacing)
+                        return;
+                }
             }
 
             if (Interlocked.CompareExchange(ref _quotaRunning, 1, 0) != 0)
@@ -343,6 +347,15 @@ namespace AgUsage.Core
             }
         }
 
+        public void SetUpdateInfo(UpdateInfo info)
+        {
+            if (_disposed != 0)
+                return;
+            lock (_stateLock)
+                _latestUpdates = info ?? new UpdateInfo();
+            PublishState();
+        }
+
         private void PublishState()
         {
             if (_disposed != 0)
@@ -357,6 +370,7 @@ namespace AgUsage.Core
                 {
                     Quota = _latestQuota,
                     Tokens = _latestTokens,
+                    Updates = _latestUpdates,
                     QuotaRefreshing = Volatile.Read(ref _quotaRunning) != 0,
                     TokensRefreshing = Volatile.Read(ref _tokenRunning) != 0,
                     UpdatedUtc = DateTime.UtcNow,
@@ -523,11 +537,16 @@ namespace AgUsage.Core
                 SwallowHotkey = s.SwallowHotkey,
                 OverlayX = s.OverlayX,
                 OverlayY = s.OverlayY,
+                HasSavedPosition = s.HasSavedPosition,
+                OverlayWidth = s.OverlayWidth,
                 OpacityPercent = s.OpacityPercent,
                 ScalePercent = s.ScalePercent,
                 ClickThrough = s.ClickThrough,
+                Minimized = s.Minimized,
                 ShowOnStartup = s.ShowOnStartup,
                 StartWithWindows = s.StartWithWindows,
+                AutoCheckUpdates = s.AutoCheckUpdates,
+                UpdateFeedUrl = s.UpdateFeedUrl ?? "",
                 AgyPath = s.AgyPath ?? "",
                 ExtraHistoryRoots = s.ExtraHistoryRoots != null ? new List<string>(s.ExtraHistoryRoots) : new List<string>(),
                 ShowTokenBreakdown = s.ShowTokenBreakdown,

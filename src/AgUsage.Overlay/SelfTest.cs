@@ -85,7 +85,39 @@ namespace AgUsage.Overlay
             };
             RenderToFile(emptyHistory, settings, nowUtc, Path.Combine(outDir, "overlay_empty_history.png"));
 
-            // High usage / warning colors check (optional extra)
+            // Minimized floating pill variant
+            var minSettings = new AppSettings
+            {
+                ScalePercent = 100,
+                OpacityPercent = 94,
+                Minimized = true,
+                Hotkey = HotkeyMode.PlusAny,
+                WeekMode = WeekMode.QuotaCycle
+            };
+            RenderToFile(demoState, minSettings, nowUtc, Path.Combine(outDir, "overlay_minimized.png"));
+
+            // Update notice banner + wide mouse-resized variant
+            var updateState = BuildDemoState(nowUtc);
+            updateState.Updates = new UpdateInfo
+            {
+                OverlayUpdateAvailable = true,
+                LatestOverlayVersion = "1.2.0",
+                LocalAgyVersion = "1.5.22",
+                LatestAgyVersion = "1.5.30",
+                AgyUpdateAvailable = true,
+                CheckedUtc = nowUtc
+            };
+            var wideSettings = new AppSettings
+            {
+                ScalePercent = 100,
+                OverlayWidth = 460,
+                OpacityPercent = 94,
+                ShowTokenBreakdown = true,
+                Hotkey = HotkeyMode.PlusAny,
+                WeekMode = WeekMode.QuotaCycle
+            };
+            RenderToFile(updateState, wideSettings, nowUtc, Path.Combine(outDir, "overlay_update_wide.png"));
+
             var selftestTxt = Path.Combine(outDir, "selftest.txt");
             File.WriteAllText(selftestTxt, "OK\n");
             return 0;

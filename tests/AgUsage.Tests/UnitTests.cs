@@ -311,11 +311,18 @@ namespace AgUsage.Tests
 
                     // Out-of-range values clamped on load
                     File.WriteAllText(Path.Combine(tmp.Path, "settings.json"),
-                        "{\"QuotaRefreshSeconds\":5,\"OpacityPercent\":10,\"ScalePercent\":999}");
+                        "{\"QuotaRefreshSeconds\":5,\"OpacityPercent\":10,\"ScalePercent\":999,\"OverlayWidth\":1200,\"OverlayX\":-400,\"OverlayY\":-50,\"HasSavedPosition\":true,\"Minimized\":true,\"AutoCheckUpdates\":false,\"UpdateFeedUrl\":\"https://example.com/u.json\"}");
                     var clamped = SettingsStore.Load();
                     Assert.Equal(15, clamped.QuotaRefreshSeconds);
                     Assert.Equal(40, clamped.OpacityPercent);
-                    Assert.Equal(160, clamped.ScalePercent);
+                    Assert.Equal(180, clamped.ScalePercent);
+                    Assert.Equal(680, clamped.OverlayWidth);
+                    Assert.Equal(-400, clamped.OverlayX);
+                    Assert.Equal(-50, clamped.OverlayY);
+                    Assert.True(clamped.HasSavedPosition);
+                    Assert.True(clamped.Minimized);
+                    Assert.False(clamped.AutoCheckUpdates);
+                    Assert.Equal("https://example.com/u.json", clamped.UpdateFeedUrl);
 
                     // Corrupt JSON => defaults (no throw)
                     File.WriteAllText(Path.Combine(tmp.Path, "settings.json"), "{corrupt!!!");

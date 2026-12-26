@@ -148,11 +148,40 @@ namespace AgUsage.Core
         public Dictionary<ModelFamily, long> FamilyTotals { get; set; } = new Dictionary<ModelFamily, long>();
     }
 
+    public static class AppInfo
+    {
+        public const string AppVersion = "1.1.0";
+        public const string TestedAgyVersion = "1.5.30";
+        public const string OfficialReleasesUrl = "https://antigravity.google/api/releases.json";
+    }
+
+    public sealed class UpdateInfo
+    {
+        public bool OverlayUpdateAvailable { get; set; }
+        public string LatestOverlayVersion { get; set; } = "";
+        public string OverlayInstallerUrl { get; set; } = "";
+        public string OverlaySha256 { get; set; } = "";
+        public string OverlayReleaseNotes { get; set; } = "";
+
+        public string LocalAgyVersion { get; set; } = "";
+        public string LatestAgyVersion { get; set; } = "";
+        public string LatestAppVersion { get; set; } = "";
+        public string LatestModelRelease { get; set; } = "";
+        public bool AgyUpdateAvailable { get; set; }
+        public bool NewerAgyThanTested { get; set; }
+
+        public DateTime CheckedUtc { get; set; }
+        public string Error { get; set; } = "";
+
+        public bool HasAnyNotice => OverlayUpdateAvailable || AgyUpdateAvailable || NewerAgyThanTested;
+    }
+
     /// <summary>Immutable-ish snapshot pushed to the UI.</summary>
     public sealed class UsageState
     {
         public QuotaSnapshot Quota { get; set; } = new QuotaSnapshot();
         public TokenReport Tokens { get; set; } = new TokenReport();
+        public UpdateInfo Updates { get; set; } = new UpdateInfo();
         public bool QuotaRefreshing { get; set; }
         public bool TokensRefreshing { get; set; }
         public DateTime UpdatedUtc { get; set; }
@@ -180,13 +209,21 @@ namespace AgUsage.Core
         public bool SwallowHotkey { get; set; } = false;
         public int OverlayX { get; set; } = -1;
         public int OverlayY { get; set; } = -1;
+        /// <summary>True once user dragged the overlay (supports negative multi-monitor coordinates).</summary>
+        public bool HasSavedPosition { get; set; } = false;
+        /// <summary>Custom logical width in px (0 = auto from BaseWidth * ScalePercent; 260..680).</summary>
+        public int OverlayWidth { get; set; } = 0;
         /// <summary>Overall overlay opacity 40..100 (%).</summary>
         public int OpacityPercent { get; set; } = 92;
-        /// <summary>Scale 80..160 (%).</summary>
+        /// <summary>Scale 75..180 (%).</summary>
         public int ScalePercent { get; set; } = 100;
         public bool ClickThrough { get; set; } = false;
+        public bool Minimized { get; set; } = false;
         public bool ShowOnStartup { get; set; } = true;
         public bool StartWithWindows { get; set; } = true;
+        public bool AutoCheckUpdates { get; set; } = true;
+        /// <summary>Optional HTTPS URL for update manifest JSON or GitHub Releases API.</summary>
+        public string UpdateFeedUrl { get; set; } = "";
         /// <summary>Optional explicit path to agy.exe; empty = auto-detect.</summary>
         public string AgyPath { get; set; } = "";
         /// <summary>Optional extra history roots (each may contain conversations\ or be it).</summary>

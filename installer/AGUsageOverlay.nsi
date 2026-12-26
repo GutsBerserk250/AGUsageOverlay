@@ -7,7 +7,7 @@ Unicode true
 
 !define APP_NAME        "AG Usage Overlay"
 !define APP_EXE         "AGUsageOverlay.exe"
-!define APP_VERSION     "1.0.1"
+!define APP_VERSION     "1.1.0"
 !define APP_PUBLISHER   "AG Usage Overlay"
 !define APP_DESC        "Overlay de uso semanal de Google Antigravity"
 !define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\AGUsageOverlay"
@@ -25,8 +25,8 @@ ShowInstDetails nevershow
 ShowUninstDetails nevershow
 
 ; Version metadata
-VIProductVersion "1.0.1.0"
-VIFileVersion    "1.0.1.0"
+VIProductVersion "1.1.0.0"
+VIFileVersion    "1.1.0.0"
 VIAddVersionKey /LANG=3082 "ProductName"      "${APP_NAME}"
 VIAddVersionKey /LANG=3082 "ProductVersion"   "${APP_VERSION}"
 VIAddVersionKey /LANG=3082 "FileVersion"      "${APP_VERSION}"

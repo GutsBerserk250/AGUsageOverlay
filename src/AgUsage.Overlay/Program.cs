@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using AgUsage.Core;
 
@@ -16,6 +17,7 @@ namespace AgUsage.Overlay
         private static int Main(string[] args)
         {
             RegisterGlobalExceptionHandlers();
+            UpdateManager.EnsureTls12();
             NativeMethods.TryEnablePerMonitorDpiV2();
 
             // Parse CLI flags
@@ -66,7 +68,6 @@ namespace AgUsage.Overlay
             {
                 if (!createdNew)
                 {
-                    // Signal existing instance to show the overlay
                     if (showMsg != 0)
                     {
                         NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, showMsg, IntPtr.Zero, IntPtr.Zero);
@@ -115,16 +116,25 @@ namespace AgUsage.Overlay
 
     internal sealed class OverlayAppContext : ApplicationContext
     {
+        private static readonly TimeSpan AutoUpdateInterval = TimeSpan.FromHours(6);
+
         private readonly AppSettings _settings;
         private readonly UsageEngine _engine;
         private readonly OverlayWindow _overlay;
         private readonly TrayController _tray;
         private readonly KeyboardHook _hook;
+        private readonly System.Threading.Timer _updateTimer;
+        private readonly CancellationTokenSource _updateCts = new CancellationTokenSource();
+
+        private UpdateInfo _latestUpdates = new UpdateInfo();
+        private int _updateCheckRunning;
+        private int _topMostSuspendCount;
         private bool _exiting;
 
         public OverlayAppContext(bool startInTray, int showExistingMessage)
         {
             _settings = SettingsStore.Load() ?? new AppSettings();
+            ModelNames.EnsureDiskAliasesLoaded();
             AutoStart.Sync(_settings.StartWithWindows);
 
             _engine = new UsageEngine(_settings);
@@ -133,14 +143,24 @@ namespace AgUsage.Overlay
                 _settings,
                 showExistingMessage,
                 onShowExistingRequested: () => ShowOverlay(),
-                onPositionCommitted: OnPositionCommitted,
-                onContextMenuRequested: pt => _tray.ShowContextMenuAt(pt));
+                onLayoutCommitted: OnLayoutCommitted,
+                onContextMenuRequested: pt => _tray.ShowContextMenuAt(pt),
+                onToggleMinimize: ToggleMinimize,
+                onHideRequested: HideOverlay,
+                onUpdateBannerClicked: OpenUpdateDialog);
 
             _tray = new TrayController(
                 _settings,
                 isOverlayVisible: () => _overlay.Visible,
                 onToggleOverlay: ToggleOverlay,
+                onToggleMinimize: ToggleMinimize,
                 onRefreshNow: () => _engine.RefreshNow(),
+                onCheckUpdatesNow: () => CheckUpdatesAsync(showDialogWhenDone: true),
+                onOpenUpdateDialog: OpenUpdateDialog,
+                onInstallLocalUpdate: InstallLocalUpdate,
+                onConfigureUpdateFeed: ConfigureUpdateFeed,
+                onUpdateAgyCli: OpenUpdateAgyDialog,
+                onSuspendTopMost: SetTopMostSuspended,
                 onSettingsChanged: OnSettingsChanged,
                 onExit: ExitApp);
 
@@ -161,6 +181,39 @@ namespace AgUsage.Overlay
             }
 
             _engine.Start();
+
+            // Delayed non-blocking auto-update check (4s after startup, then every 6h)
+            _updateTimer = new System.Threading.Timer(_ =>
+            {
+                if (!_exiting && _settings.AutoCheckUpdates)
+                {
+                    CheckUpdatesAsync(showDialogWhenDone: false);
+                }
+            }, null, TimeSpan.FromSeconds(4), AutoUpdateInterval);
+        }
+
+        private void SetTopMostSuspended(bool suspend)
+        {
+            if (_exiting || _overlay.IsDisposed) return;
+            if (suspend)
+                _topMostSuspendCount++;
+            else
+                _topMostSuspendCount = Math.Max(0, _topMostSuspendCount - 1);
+
+            _overlay.SetTopMostSuspended(_topMostSuspendCount > 0);
+        }
+
+        private void RunWithDialog(Action dialogAction)
+        {
+            SetTopMostSuspended(true);
+            try
+            {
+                dialogAction();
+            }
+            finally
+            {
+                SetTopMostSuspended(false);
+            }
         }
 
         private void OnEngineStateChanged(UsageState state)
@@ -191,14 +244,9 @@ namespace AgUsage.Overlay
         private void ToggleOverlay()
         {
             if (_overlay.Visible)
-            {
-                _overlay.HideOverlay();
-            }
+                HideOverlay();
             else
-            {
                 ShowOverlay();
-            }
-            _tray.RefreshMenuChecks();
         }
 
         private void ShowOverlay()
@@ -208,11 +256,31 @@ namespace AgUsage.Overlay
             _tray.RefreshMenuChecks();
         }
 
-        private void OnPositionCommitted(Point location)
+        private void HideOverlay()
         {
-            _settings.OverlayX = location.X;
-            _settings.OverlayY = location.Y;
+            _overlay.HideOverlay();
+            _tray.RefreshMenuChecks();
+        }
+
+        private void ToggleMinimize()
+        {
+            _settings.Minimized = !_settings.Minimized;
             SettingsStore.Save(_settings);
+            if (!_overlay.Visible)
+            {
+                ShowOverlay();
+            }
+            else
+            {
+                _overlay.ApplySettings();
+                _tray.RefreshMenuChecks();
+            }
+        }
+
+        private void OnLayoutCommitted()
+        {
+            SettingsStore.Save(_settings);
+            _tray.RefreshMenuChecks();
         }
 
         private void OnSettingsChanged()
@@ -224,15 +292,135 @@ namespace AgUsage.Overlay
             _tray.RefreshMenuChecks();
         }
 
+        private void CheckUpdatesAsync(bool showDialogWhenDone)
+        {
+            if (_exiting) return;
+            if (Interlocked.CompareExchange(ref _updateCheckRunning, 1, 0) != 0)
+                return;
+
+            string agyPath = _settings.AgyPath;
+            string feedUrl = _settings.UpdateFeedUrl;
+
+            Task.Run(async () =>
+            {
+                UpdateInfo info = null;
+                try
+                {
+                    info = await UpdateManager.CheckForUpdatesAsync(
+                        AppInfo.AppVersion,
+                        agyPath,
+                        feedUrl,
+                        _updateCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    info = new UpdateInfo
+                    {
+                        CheckedUtc = DateTime.UtcNow,
+                        Error = ex.Message,
+                    };
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _updateCheckRunning, 0);
+                }
+
+                if (info == null || _exiting) return;
+                _latestUpdates = info;
+                _engine.SetUpdateInfo(info);
+
+                if (showDialogWhenDone && !_overlay.IsDisposed && _overlay.IsHandleCreated)
+                {
+                    try
+                    {
+                        _overlay.BeginInvoke((Action)(() =>
+                        {
+                            if (!_exiting) OpenUpdateDialog();
+                        }));
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private void OpenUpdateDialog()
+        {
+            if (_exiting) return;
+            RunWithDialog(() =>
+            {
+                UpdateDialogs.ShowStatusDialog(
+                    _latestUpdates,
+                    _settings,
+                    onRecheck: () => _latestUpdates,
+                    onLaunchInstallerAndExit: LaunchInstallerAndExit,
+                    onOpenConfigFeed: ConfigureUpdateFeed);
+            });
+        }
+
+        private void InstallLocalUpdate()
+        {
+            if (_exiting) return;
+            RunWithDialog(() => UpdateDialogs.PromptLocalInstallerUpdate(LaunchInstallerAndExit));
+        }
+
+        private void ConfigureUpdateFeed()
+        {
+            if (_exiting) return;
+            string nextUrl = null;
+            RunWithDialog(() =>
+            {
+                nextUrl = UpdateDialogs.PromptUpdateFeedUrl(_settings.UpdateFeedUrl);
+            });
+
+            if (nextUrl != null)
+            {
+                _settings.UpdateFeedUrl = nextUrl;
+                SettingsStore.Save(_settings);
+                _tray.RefreshMenuChecks();
+                CheckUpdatesAsync(showDialogWhenDone: true);
+            }
+        }
+
+        private void OpenUpdateAgyDialog()
+        {
+            if (_exiting) return;
+            RunWithDialog(() => UpdateDialogs.ShowUpdateAgyDialog());
+        }
+
+        private void LaunchInstallerAndExit(string installerPath, bool silent)
+        {
+            try
+            {
+                UpdateManager.LaunchInstaller(installerPath, silent);
+                ExitApp();
+            }
+            catch (Exception ex)
+            {
+                Program.LogError("UpdateLaunch", ex);
+                RunWithDialog(() => MessageBox.Show(
+                    "No se pudo iniciar el instalador:\n" + ex.Message,
+                    "AG Usage Overlay",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error));
+            }
+        }
+
         private void ExitApp()
         {
             if (_exiting) return;
             _exiting = true;
+            try { _updateCts.Cancel(); } catch { }
+            try { _updateTimer.Dispose(); } catch { }
             try { _engine.StateChanged -= OnEngineStateChanged; } catch { }
             try { _hook.Dispose(); } catch { }
             try { _engine.Dispose(); } catch { }
             try { _overlay.HideOverlay(); _overlay.Dispose(); } catch { }
             try { _tray.Dispose(); } catch { }
+            try { _updateCts.Dispose(); } catch { }
             ExitThread();
         }
 
