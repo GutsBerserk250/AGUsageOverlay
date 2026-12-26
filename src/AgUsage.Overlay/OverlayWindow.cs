@@ -67,7 +67,7 @@ namespace AgUsage.Overlay
                             | NativeMethods.WS_EX_TOOLWINDOW
                             | NativeMethods.WS_EX_TOPMOST
                             | NativeMethods.WS_EX_NOACTIVATE;
-                if (_settings.ClickThrough)
+                if (_settings != null && _settings.ClickThrough)
                 {
                     cp.ExStyle |= NativeMethods.WS_EX_TRANSPARENT;
                 }

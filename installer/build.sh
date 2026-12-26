@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 OUT_EXE="$DIST_DIR/AGUsageOverlay.exe"
-SETUP_EXE="$DIST_DIR/AGUsageOverlay_Setup_1.0.0.exe"
+SETUP_EXE="$DIST_DIR/AGUsageOverlay_Setup_1.0.1.exe"
 
 mkdir -p "$DIST_DIR"
 
