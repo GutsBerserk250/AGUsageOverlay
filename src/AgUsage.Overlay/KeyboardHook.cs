@@ -13,6 +13,8 @@ namespace AgUsage.Overlay
         private volatile bool _swallow = false;
         private bool _oemPlusDown;
         private bool _numpadPlusDown;
+        private long _oemPlusDownTick;
+        private long _numpadPlusDownTick;
         private bool _disposed;
 
         public KeyboardHook(HotkeyMode mode, bool swallow, Action onToggle)
@@ -65,6 +67,7 @@ namespace AgUsage.Overlay
                         int vk = unchecked((int)info.vkCode);
                         if (vk == NativeMethods.VK_OEM_PLUS || vk == NativeMethods.VK_ADD)
                         {
+                            long nowMs = Environment.TickCount & 0x7FFFFFFF;
                             if (isUp)
                             {
                                 if (vk == NativeMethods.VK_OEM_PLUS) _oemPlusDown = false;
@@ -72,9 +75,22 @@ namespace AgUsage.Overlay
                             }
                             else
                             {
-                                bool isRepeat = vk == NativeMethods.VK_OEM_PLUS ? _oemPlusDown : _numpadPlusDown;
-                                if (vk == NativeMethods.VK_OEM_PLUS) _oemPlusDown = true;
-                                else _numpadPlusDown = true;
+                                bool wasDown = vk == NativeMethods.VK_OEM_PLUS ? _oemPlusDown : _numpadPlusDown;
+                                long prevTick = vk == NativeMethods.VK_OEM_PLUS ? _oemPlusDownTick : _numpadPlusDownTick;
+                                // If >1.5s elapsed since last down event, prior key-up was missed (e.g. elevated window): do not treat as repeat.
+                                long elapsed = (nowMs - prevTick) & 0x7FFFFFFF;
+                                bool isRepeat = wasDown && elapsed < 1500;
+
+                                if (vk == NativeMethods.VK_OEM_PLUS)
+                                {
+                                    _oemPlusDown = true;
+                                    _oemPlusDownTick = nowMs;
+                                }
+                                else
+                                {
+                                    _numpadPlusDown = true;
+                                    _numpadPlusDownTick = nowMs;
+                                }
 
                                 if (MatchesMode(vk, _mode))
                                 {

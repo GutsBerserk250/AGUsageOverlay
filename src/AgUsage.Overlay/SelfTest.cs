@@ -101,7 +101,7 @@ namespace AgUsage.Overlay
             updateState.Updates = new UpdateInfo
             {
                 OverlayUpdateAvailable = true,
-                LatestOverlayVersion = "1.2.0",
+                LatestOverlayVersion = "1.3.0",
                 LocalAgyVersion = "1.5.22",
                 LatestAgyVersion = "1.5.30",
                 AgyUpdateAvailable = true,
@@ -117,6 +117,33 @@ namespace AgUsage.Overlay
                 WeekMode = WeekMode.QuotaCycle
             };
             RenderToFile(updateState, wideSettings, nowUtc, Path.Combine(outDir, "overlay_update_wide.png"));
+
+            // Finished / stopped project state (RunningCount = 0)
+            var finishedState = BuildDemoState(nowUtc);
+            finishedState.Activity = new ActivityReport
+            {
+                ScannedUtc = nowUtc,
+                RunningCount = 0,
+                Projects = new List<ProjectActivity>
+                {
+                    new ProjectActivity
+                    {
+                        SessionId = "demo-done-01",
+                        ProjectName = "AGUsageOverlay",
+                        TaskTitle = "Monitor en tiempo real y TopMost",
+                        CurrentAction = "Tarea completada (6/6) · detenido",
+                        Client = "App",
+                        ModelDisplay = "Gemini Neon",
+                        Status = ProjectActivityStatus.Completed,
+                        CompletedSteps = 6,
+                        TotalSteps = 6,
+                        StepCount = 22,
+                        SessionTokens = 310_000,
+                        LastActivityUtc = nowUtc.AddSeconds(-8),
+                    }
+                }
+            };
+            RenderToFile(finishedState, settings, nowUtc, Path.Combine(outDir, "overlay_finished_idle.png"));
 
             var selftestTxt = Path.Combine(outDir, "selftest.txt");
             File.WriteAllText(selftestTxt, "OK\n");
@@ -323,10 +350,10 @@ namespace AgUsage.Overlay
                             SessionId = "demo-recent-02",
                             ProjectName = "Fachada_MTY_SSG",
                             TaskTitle = "Cálculo de viento CFE y planos A3",
-                            CurrentAction = "Tarea completada (5/5)",
+                            CurrentAction = "Tarea completada (5/5) · detenido",
                             Client = "CLI",
                             ModelDisplay = "Gemini Helium",
-                            Status = ProjectActivityStatus.Recent,
+                            Status = ProjectActivityStatus.Completed,
                             CompletedSteps = 5,
                             TotalSteps = 5,
                             StepCount = 11,

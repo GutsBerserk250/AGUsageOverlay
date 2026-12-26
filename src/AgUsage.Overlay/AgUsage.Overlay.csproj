@@ -11,7 +11,7 @@
     <Optimize>true</Optimize>
     <DebugType>none</DebugType>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Company>AG Usage Overlay</Company>
     <Product>Antigravity Usage Overlay</Product>
     <Description>Overlay de uso semanal de Google Antigravity</Description>

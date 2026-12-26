@@ -817,18 +817,30 @@ namespace AgUsage.Overlay
             FontPack f,
             bool paint)
         {
+            int runningCount = activity != null ? activity.RunningCount : 0;
             var visibleProjects = new List<ProjectActivity>();
             if (activity != null && activity.Projects != null)
             {
+                int maxNonRunning = runningCount > 0 ? 1 : 1;
+                int nonRunningAdded = 0;
                 for (int i = 0; i < activity.Projects.Count && visibleProjects.Count < 3; i++)
                 {
                     var p = activity.Projects[i];
-                    if (p.IsRunning || p.Status == ProjectActivityStatus.Recent)
+                    if (p.IsRunning)
+                    {
                         visibleProjects.Add(p);
+                    }
+                    else if ((p.Status == ProjectActivityStatus.Waiting ||
+                              p.Status == ProjectActivityStatus.Completed ||
+                              p.Status == ProjectActivityStatus.Recent) &&
+                             nonRunningAdded < maxNonRunning)
+                    {
+                        visibleProjects.Add(p);
+                        nonRunningAdded++;
+                    }
                 }
             }
 
-            int runningCount = activity != null ? activity.RunningCount : 0;
             float startY = y;
 
             // Section header
@@ -846,7 +858,11 @@ namespace AgUsage.Overlay
                 }
                 else
                 {
-                    DrawRightText(g, "en espera", x + w, y + 0.5f * s, f.Tiny, TextMuted);
+                    bool hasWaiting = visibleProjects.Count > 0 && visibleProjects[0].Status == ProjectActivityStatus.Waiting;
+                    bool hasCompleted = visibleProjects.Count > 0 && visibleProjects[0].Status == ProjectActivityStatus.Completed;
+                    string idleLabel = hasWaiting ? "esperando" : (hasCompleted ? "finalizado" : "detenido");
+                    Color idleCol = hasWaiting ? BarAmber : (hasCompleted ? BarGreen : TextMuted);
+                    DrawRightText(g, idleLabel, x + w, y + 0.5f * s, f.Tiny, idleCol);
                 }
             }
             y += secH + (compact ? 5f : 6f) * s;
@@ -908,6 +924,8 @@ namespace AgUsage.Overlay
             bool paint)
         {
             bool running = proj.IsRunning;
+            bool completed = proj.Status == ProjectActivityStatus.Completed;
+            bool waiting = proj.Status == ProjectActivityStatus.Waiting;
             bool hasActionLine = !compact && !string.IsNullOrWhiteSpace(proj.CurrentAction);
             bool hasBar = proj.ProgressFraction.HasValue || running;
 
@@ -927,12 +945,16 @@ namespace AgUsage.Overlay
 
             if (!paint) return totalH;
 
-            Color accent = running ? LiveCyan : ColorOther;
+            Color accent = running ? LiveCyan : (completed ? BarGreen : (waiting ? BarAmber : ColorOther));
             var cardRect = new RectangleF(x, y, w, totalH);
             using (var cp = RoundRect(cardRect, 9f * s))
             {
-                Color bg = running ? Color.FromArgb(20, 56, 189, 248) : CardSurface;
-                Color border = running ? Color.FromArgb(62, 56, 189, 248) : CardBorder;
+                Color bg = running
+                    ? Color.FromArgb(20, 56, 189, 248)
+                    : (waiting ? Color.FromArgb(16, 245, 158, 11) : CardSurface);
+                Color border = running
+                    ? Color.FromArgb(62, 56, 189, 248)
+                    : (completed ? Color.FromArgb(48, 34, 197, 94) : (waiting ? Color.FromArgb(56, 245, 158, 11) : CardBorder));
                 using (var br = new SolidBrush(bg)) g.FillPath(br, cp);
                 using (var pen = new Pen(border, 1f)) g.DrawPath(pen, cp);
             }
@@ -941,7 +963,7 @@ namespace AgUsage.Overlay
             float iw = w - padX * 2f;
             float cy = y + padY;
 
-            // Row 1: pulsing dot + project name + right status/progress metric
+            // Row 1: pulsing dot (only while running) + project name + right status/progress metric
             float dotD = 7.5f * s;
             float dotY = cy + (row1H - dotD) / 2f;
             if (running)
@@ -954,18 +976,36 @@ namespace AgUsage.Overlay
             DrawDot(g, accent, ix, dotY, dotD);
 
             string rightMetric;
-            if (proj.ProgressFraction.HasValue)
+            Color rightColor;
+            if (running)
             {
-                int pct = (int)Math.Round(proj.ProgressFraction.Value * 100);
-                rightMetric = proj.CompletedSteps + "/" + proj.TotalSteps + " · " + pct + " %";
+                if (proj.ProgressFraction.HasValue)
+                {
+                    int pct = (int)Math.Round(proj.ProgressFraction.Value * 100);
+                    rightMetric = proj.CompletedSteps + "/" + proj.TotalSteps + " · " + pct + " %";
+                }
+                else
+                {
+                    rightMetric = proj.StepCount > 0 ? "Paso " + proj.StepCount + " · activo" : "EN EJECUCIÓN";
+                }
+                rightColor = Color.FromArgb(245, 125, 211, 252);
             }
-            else if (running)
+            else if (completed)
             {
-                rightMetric = proj.StepCount > 0 ? "Paso " + proj.StepCount + " · activo" : "EN EJECUCIÓN";
+                rightMetric = proj.TotalSteps > 0
+                    ? "Listo · " + proj.CompletedSteps + "/" + proj.TotalSteps
+                    : "Finalizado · " + FormatRelative(proj.LastActivityUtc, nowUtc);
+                rightColor = BarGreen;
+            }
+            else if (waiting)
+            {
+                rightMetric = "Esperando usuario";
+                rightColor = BarAmber;
             }
             else
             {
-                rightMetric = FormatRelative(proj.LastActivityUtc, nowUtc);
+                rightMetric = "Detenido · " + FormatRelative(proj.LastActivityUtc, nowUtc);
+                rightColor = TextSecondary;
             }
 
             var rightSz = g.MeasureString(rightMetric, f.TinyBold);
@@ -988,7 +1028,7 @@ namespace AgUsage.Overlay
                 g.DrawString(headerLabel, f.SmallBold, br, nameRect, sf);
             }
 
-            DrawRightText(g, rightMetric, ix + iw, cy + 1f * s, f.TinyBold, running ? Color.FromArgb(245, 125, 211, 252) : TextSecondary);
+            DrawRightText(g, rightMetric, ix + iw, cy + 1f * s, f.TinyBold, rightColor);
             cy += row1H;
 
             // Row 2: Task title + session tokens

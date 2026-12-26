@@ -23,7 +23,9 @@ namespace AgUsage.Overlay
         private readonly Action _onInstallLocalUpdate;
         private readonly Action _onConfigureUpdateFeed;
         private readonly Action _onUpdateAgyCli;
-        private readonly Action<bool> _onSuspendTopMost;
+        private readonly Action<bool> _onMenuSuspendTopMost;
+        private readonly Action<bool> _onDialogSuspendTopMost;
+        private readonly Action _onResetLayout;
         private readonly Action _onSettingsChanged;
         private readonly Action _onExit;
 
@@ -59,7 +61,9 @@ namespace AgUsage.Overlay
             Action onInstallLocalUpdate,
             Action onConfigureUpdateFeed,
             Action onUpdateAgyCli,
-            Action<bool> onSuspendTopMost,
+            Action<bool> onMenuSuspendTopMost,
+            Action<bool> onDialogSuspendTopMost,
+            Action onResetLayout,
             Action onSettingsChanged,
             Action onExit)
         {
@@ -73,7 +77,9 @@ namespace AgUsage.Overlay
             _onInstallLocalUpdate = onInstallLocalUpdate;
             _onConfigureUpdateFeed = onConfigureUpdateFeed;
             _onUpdateAgyCli = onUpdateAgyCli;
-            _onSuspendTopMost = onSuspendTopMost;
+            _onMenuSuspendTopMost = onMenuSuspendTopMost;
+            _onDialogSuspendTopMost = onDialogSuspendTopMost;
+            _onResetLayout = onResetLayout;
             _onSettingsChanged = onSettingsChanged;
             _onExit = onExit;
 
@@ -94,11 +100,14 @@ namespace AgUsage.Overlay
 
         public ContextMenuStrip ContextMenu => _menu;
 
+        public bool IsMenuOpen => _menu != null && !_menu.IsDisposed && _menu.Visible;
+
         public void ShowContextMenuAt(Point screenPoint)
         {
             RefreshMenuChecks();
-            // Suspend overlay TopMost BEFORE showing the popup so the menu NEVER falls behind the overlay.
-            try { _onSuspendTopMost?.Invoke(true); } catch { }
+            // Idempotent menu suspension BEFORE showing the popup so the menu NEVER falls behind the overlay
+            // and NEVER leaks a ref-count when menu.Opening also fires.
+            try { _onMenuSuspendTopMost?.Invoke(true); } catch { }
 
             try
             {
@@ -282,12 +291,12 @@ namespace AgUsage.Overlay
             menu.Opening += (_, __) =>
             {
                 RefreshMenuChecks();
-                try { _onSuspendTopMost?.Invoke(true); } catch { }
+                try { _onMenuSuspendTopMost?.Invoke(true); } catch { }
             };
             menu.Opened += (s, _) => PromoteMenuTopMost(s as ToolStripDropDown);
             menu.Closed += (_, __) =>
             {
-                try { _onSuspendTopMost?.Invoke(false); } catch { }
+                try { _onMenuSuspendTopMost?.Invoke(false); } catch { }
             };
 
             _toggleItem = new ToolStripMenuItem("Mostrar / Ocultar (+)", null, (_, __) => _onToggleOverlay?.Invoke())
@@ -378,12 +387,19 @@ namespace AgUsage.Overlay
             _scaleMenu.DropDownItems.Add(new ToolStripSeparator());
             _scaleMenu.DropDownItems.Add(new ToolStripMenuItem("Restablecer tamaño y posición", null, (_, __) =>
             {
-                _settings.ScalePercent = 100;
-                _settings.OverlayWidth = 0;
-                _settings.HasSavedPosition = false;
-                _settings.OverlayX = -1;
-                _settings.OverlayY = -1;
-                NotifyChanged();
+                if (_onResetLayout != null)
+                {
+                    _onResetLayout();
+                }
+                else
+                {
+                    _settings.ScalePercent = 100;
+                    _settings.OverlayWidth = 0;
+                    _settings.HasSavedPosition = false;
+                    _settings.OverlayX = -1;
+                    _settings.OverlayY = -1;
+                    NotifyChanged();
+                }
             }));
             WireTopMostDropDown(_scaleMenu);
             menu.Items.Add(_scaleMenu);
@@ -494,7 +510,7 @@ namespace AgUsage.Overlay
 
         private void PromptAgyPath()
         {
-            try { _onSuspendTopMost?.Invoke(true); } catch { }
+            try { _onDialogSuspendTopMost?.Invoke(true); } catch { }
             try
             {
                 using (var dlg = new OpenFileDialog())
@@ -537,7 +553,7 @@ namespace AgUsage.Overlay
             }
             finally
             {
-                try { _onSuspendTopMost?.Invoke(false); } catch { }
+                try { _onDialogSuspendTopMost?.Invoke(false); } catch { }
             }
         }
 

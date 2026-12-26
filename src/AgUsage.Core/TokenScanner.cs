@@ -20,6 +20,7 @@ namespace AgUsage.Core
             public bool HasWal;
             public long WalSize;
             public DateTime WalMtimeUtc;
+            public ulong WalSig;
             public List<TokenUsageEvent> Events;
         }
 
@@ -145,7 +146,8 @@ namespace AgUsage.Core
                     long dbSize, walSize;
                     DateTime dbMtime, walMtime;
                     bool hasWal;
-                    if (!TryStatDb(db.Path, out dbSize, out dbMtime, out hasWal, out walSize, out walMtime))
+                    ulong walSig;
+                    if (!TryStatDb(db.Path, out dbSize, out dbMtime, out hasWal, out walSize, out walMtime, out walSig))
                     {
                         report.DatabasesFailed++;
                         _cache.Remove(db.Path);
@@ -158,7 +160,8 @@ namespace AgUsage.Core
                         cached.DbMtimeUtc == dbMtime &&
                         cached.HasWal == hasWal &&
                         cached.WalSize == walSize &&
-                        cached.WalMtimeUtc == walMtime)
+                        cached.WalMtimeUtc == walMtime &&
+                        cached.WalSig == walSig)
                     {
                         AppendEvents(allEvents, cached.Events, retentionCutoff);
                         continue;
@@ -182,6 +185,7 @@ namespace AgUsage.Core
                             HasWal = hasWal,
                             WalSize = walSize,
                             WalMtimeUtc = walMtime,
+                            WalSig = walSig,
                             Events = retained,
                         };
                         AppendEvents(allEvents, retained, retentionCutoff);
@@ -299,13 +303,15 @@ namespace AgUsage.Core
             out DateTime dbMtimeUtc,
             out bool hasWal,
             out long walSize,
-            out DateTime walMtimeUtc)
+            out DateTime walMtimeUtc,
+            out ulong walSig)
         {
             dbSize = 0;
             dbMtimeUtc = DateTime.MinValue;
             hasWal = false;
             walSize = 0;
             walMtimeUtc = DateTime.MinValue;
+            walSig = 0;
 
             try
             {
@@ -315,18 +321,67 @@ namespace AgUsage.Core
                 dbSize = dbInfo.Length;
                 dbMtimeUtc = dbInfo.LastWriteTimeUtc;
 
-                var walInfo = new FileInfo(path + "-wal");
+                string walPath = path + "-wal";
+                var walInfo = new FileInfo(walPath);
                 if (walInfo.Exists)
                 {
                     hasWal = true;
                     walSize = walInfo.Length;
                     walMtimeUtc = walInfo.LastWriteTimeUtc;
+                    walSig = ComputeWalSignature(walPath);
                 }
                 return true;
             }
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Fast FNV-1a 64-bit signature over the SQLite WAL header (salt-1/salt-2) and tail bytes.
+        /// Catches in-place WAL writes on Windows NTFS even when FileInfo.Length/LastWriteTimeUtc lag.
+        /// </summary>
+        internal static ulong ComputeWalSignature(string walPath)
+        {
+            try
+            {
+                using (var fs = new FileStream(walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    long len = fs.Length;
+                    if (len <= 0) return 0;
+
+                    ulong hash = 14695981039346656037UL;
+                    hash ^= (ulong)len;
+                    hash *= 1099511628211UL;
+
+                    byte[] head = new byte[Math.Min(64, (int)len)];
+                    int r1 = fs.Read(head, 0, head.Length);
+                    for (int i = 0; i < r1; i++)
+                    {
+                        hash ^= head[i];
+                        hash *= 1099511628211UL;
+                    }
+
+                    if (len > 64)
+                    {
+                        long tailPos = Math.Max(64, len - 64);
+                        fs.Seek(tailPos, SeekOrigin.Begin);
+                        byte[] tail = new byte[(int)(len - tailPos)];
+                        int r2 = fs.Read(tail, 0, tail.Length);
+                        for (int i = 0; i < r2; i++)
+                        {
+                            hash ^= tail[i];
+                            hash *= 1099511628211UL;
+                        }
+                    }
+
+                    return hash;
+                }
+            }
+            catch
+            {
+                return 0;
             }
         }
 

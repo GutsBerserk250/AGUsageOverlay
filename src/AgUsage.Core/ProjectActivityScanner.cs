@@ -8,19 +8,24 @@ namespace AgUsage.Core
 {
     /// <summary>
     /// Lightweight, 100% read-only real-time monitor for active Antigravity projects and task progress.
-    /// Reads:
-    ///   1) Recently touched conversation DBs (.db / .db-wal mtime + step count + latest step blob),
-    ///   2) Brain artifacts (task.md checklists &amp; transcript.jsonl tail for update_steps / update_focus),
-    ///   3) Optional IDE state.vscdb trajectorySummaries &amp; conversation_summaries.db for workspace/title metadata.
-    /// Cached by file (size, mtime) so idle 2-second polls do near-zero I/O and never lock Antigravity.
+    /// Accurately distinguishes actively executing projects from completed, waiting-for-user, or stopped sessions:
+    ///   1) SQLite conversation DBs (.db / .db-wal + WAL header/tail signature): reads steps.status (CortexStepStatus:
+    ///      1/2=RUNNING, 3=DONE, 4/5/6=ERROR/CANCELED, 9=WAITING), steps.step_payload or steps.data protobuf,
+    ///      and trajectory_metadata_blob workspace URI.
+    ///   2) Brain artifacts (task.md checklists &amp; transcript.jsonl tail): detects live steps, focus, workspace cwd,
+    ///      checklist completion (N/N), and terminal assistant/notify_user turn-end markers (0 s stop lag).
+    ///   3) Optional IDE state.vscdb trajectorySummaries: used strictly for workspace/title metadata (never fakes Running).
     /// </summary>
     public sealed class ProjectActivityScanner
     {
-        private const int RunningRecencySeconds = 35;
-        private const int ActiveFlagRecencySeconds = 90;
-        private const int InProgressChecklistRecencySeconds = 180;
-        private const int RecentWindowMinutes = 20;
+        // Tight, honest thresholds so stopped tasks NEVER linger as "Running"
+        private const int ExplicitRunningMaxAgeSeconds = 90;  // Protects against zombie status=2 if Antigravity crashed
+        private const int DoneStepGraceSeconds = 6;           // Brief anti-flicker window between consecutive tool calls
+        private const int FallbackRunningRecencySeconds = 10; // When no explicit step status column exists
+        private const int HotDbBypassWindowSeconds = 120;     // Always probe top 2 hot DBs directly on NTFS WAL
+        private const int RecentWindowMinutes = 10;
         private const int MaxInspectedConversations = 8;
+        private const int MaxHotDbProbes = 2;
         private const int TranscriptTailBytes = 48 * 1024;
 
         private static readonly Regex CheckboxRegex = new Regex(
@@ -34,7 +39,7 @@ namespace AgUsage.Core
         private readonly string _appDataDir;
         private readonly object _cacheLock = new object();
 
-        // Cache for IDE state.vscdb summaries
+        // Cache for IDE state.vscdb summaries (metadata only)
         private long _vscdbSize;
         private DateTime _vscdbMtimeUtc;
         private Dictionary<string, SummaryMeta> _vscdbSummaries = new Dictionary<string, SummaryMeta>(StringComparer.OrdinalIgnoreCase);
@@ -44,6 +49,17 @@ namespace AgUsage.Core
 
         // Cache for brain folder parsing (task.md + transcript.jsonl)
         private readonly Dictionary<string, BrainCache> _brainCache = new Dictionary<string, BrainCache>(StringComparer.OrdinalIgnoreCase);
+
+        // Observed live-change tracker: records exact UTC instant when steps/WAL/brain bytes changed
+        private readonly Dictionary<string, SessionChangeTrack> _changeTrack = new Dictionary<string, SessionChangeTrack>(StringComparer.OrdinalIgnoreCase);
+
+        internal enum DbStepRunState
+        {
+            Unknown = 0,
+            Running = 1,
+            Waiting = 2,
+            Done = 3,
+        }
 
         internal sealed class SummaryMeta
         {
@@ -55,18 +71,35 @@ namespace AgUsage.Core
             public DateTime UpdatedUtc;
         }
 
+        private sealed class SessionChangeTrack
+        {
+            public long LastDbSize;
+            public long LastWalSize;
+            public ulong LastWalSig;
+            public int LastStepCount;
+            public long LastTaskSize;
+            public long LastTranscriptSize;
+            public DateTime LastObservedChangeUtc;
+            public bool WasRunning;
+        }
+
         private sealed class DbQuickCache
         {
             public long DbSize;
             public DateTime DbMtimeUtc;
             public long WalSize;
             public DateTime WalMtimeUtc;
+            public ulong WalSig;
             public int StepCount;
             public string ProjectName = "";
             public string TaskTitle = "";
             public string CurrentAction = "";
             public int CompletedSteps;
             public int TotalSteps;
+            public bool HasInProgressStep;
+            public DbStepRunState LatestStepState = DbStepRunState.Unknown;
+            public bool LatestStepIsTerminal;
+            public bool LatestStepHasToolCall;
         }
 
         private sealed class BrainCache
@@ -75,11 +108,15 @@ namespace AgUsage.Core
             public DateTime TaskMtimeUtc;
             public long TranscriptSize;
             public DateTime TranscriptMtimeUtc;
+            public string WorkspaceName = "";
             public string TaskTitle = "";
             public string CurrentAction = "";
             public int CompletedSteps;
             public int TotalSteps;
             public bool HasInProgressStep;
+            public bool AllStepsDone;
+            public bool TurnEnded;
+            public bool WaitingForUser;
         }
 
         public ProjectActivityScanner()
@@ -115,7 +152,8 @@ namespace AgUsage.Core
                     var db = dbs[i];
                     long dbSize, walSize;
                     DateTime dbMtime, walMtime;
-                    if (!TryStat(db.Path, out dbSize, out dbMtime, out walSize, out walMtime))
+                    ulong walSig;
+                    if (!TryStat(db.Path, out dbSize, out dbMtime, out walSize, out walMtime, out walSig))
                         continue;
 
                     DateTime latestWrite = walMtime > dbMtime ? walMtime : dbMtime;
@@ -129,6 +167,7 @@ namespace AgUsage.Core
                         DbMtimeUtc = dbMtime,
                         WalSize = walSize,
                         WalMtimeUtc = walMtime,
+                        WalSig = walSig,
                         LatestWriteUtc = latestWrite,
                     });
                 }
@@ -138,6 +177,7 @@ namespace AgUsage.Core
                 int limit = Math.Min(candidates.Count, MaxInspectedConversations);
                 var brainIndex = DiscoverBrainDirectories(_homeDir);
                 var seenSessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int hotProbesUsed = 0;
 
                 for (int i = 0; i < limit; i++)
                 {
@@ -145,12 +185,16 @@ namespace AgUsage.Core
                     if (string.IsNullOrEmpty(c.Db.SessionId) || !seenSessions.Add(c.Db.SessionId))
                         continue;
 
-                    var proj = BuildProjectActivity(c, summaries, brainIndex, sessionStats, now);
+                    bool isHot = hotProbesUsed < MaxHotDbProbes &&
+                                 ((now - c.LatestWriteUtc).TotalSeconds <= HotDbBypassWindowSeconds || WasSessionRunning(c.Db.SessionId));
+                    if (isHot) hotProbesUsed++;
+
+                    var proj = BuildProjectActivity(c, isHot, summaries, brainIndex, sessionStats, now);
                     if (proj != null)
                         report.Projects.Add(proj);
                 }
 
-                // Also check brain-only active sessions (e.g. fresh task.md / transcript before DB flush)
+                // Also check brain-only active/recent sessions (e.g. fresh task.md / transcript before DB flush)
                 foreach (var kv in brainIndex)
                 {
                     if (seenSessions.Contains(kv.Key))
@@ -162,29 +206,46 @@ namespace AgUsage.Core
 
                     SummaryMeta meta;
                     summaries.TryGetValue(kv.Key, out meta);
-                    double ageSec = Math.Max(0, (now - latestBrain).TotalSeconds);
-                    var status = (ageSec <= RunningRecencySeconds || (brain.HasInProgressStep && ageSec <= InProgressChecklistRecencySeconds))
-                        ? ProjectActivityStatus.Running
-                        : ProjectActivityStatus.Recent;
+                    DateTime effectiveWrite = UpdateChangeTrack(kv.Key, 0, 0, 0, 0, brain.TaskSize, brain.TranscriptSize, latestBrain, now);
+                    double ageSec = Math.Max(0, (now - effectiveWrite).TotalSeconds);
+
+                    var status = ClassifyStatus(
+                        quick: null,
+                        brain: brain,
+                        completed: brain.CompletedSteps,
+                        total: brain.TotalSteps,
+                        hasInProgress: brain.HasInProgressStep,
+                        ageSec: ageSec);
+
+                    SetSessionWasRunning(kv.Key, status == ProjectActivityStatus.Running);
+
+                    string projName = FirstNonEmpty(
+                        meta != null ? meta.ProjectName : "",
+                        brain.WorkspaceName,
+                        "Proyecto local");
+
+                    string action = ResolveActionText(status, brain, null, meta, brain.CompletedSteps, brain.TotalSteps);
 
                     report.Projects.Add(new ProjectActivity
                     {
                         SessionId = kv.Key,
-                        ProjectName = meta != null && !string.IsNullOrEmpty(meta.ProjectName) ? meta.ProjectName : "Proyecto local",
-                        TaskTitle = FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "", ShortId(kv.Key)),
-                        CurrentAction = FirstNonEmpty(brain.CurrentAction, meta != null ? meta.CurrentAction : "", status == ProjectActivityStatus.Running ? "Ejecutando tarea…" : "Actividad reciente"),
+                        ProjectName = Truncate(projName, 44),
+                        TaskTitle = Truncate(FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "", ShortId(kv.Key)), 72),
+                        CurrentAction = Truncate(action, 88),
                         Client = "App",
                         Status = status,
                         CompletedSteps = brain.CompletedSteps,
                         TotalSteps = brain.TotalSteps,
-                        LastActivityUtc = latestBrain,
+                        LastActivityUtc = effectiveWrite,
                     });
                 }
 
-                // Sort: Running first, then Recent, then most recent timestamp
+                // Sort: Running first, then Waiting, then Completed/Recent by most recent timestamp
                 report.Projects.Sort((a, b) =>
                 {
-                    int sc = ((int)b.Status).CompareTo((int)a.Status);
+                    int ra = a.IsRunning ? 2 : (a.Status == ProjectActivityStatus.Waiting ? 1 : 0);
+                    int rb = b.IsRunning ? 2 : (b.Status == ProjectActivityStatus.Waiting ? 1 : 0);
+                    int sc = rb.CompareTo(ra);
                     if (sc != 0) return sc;
                     return b.LastActivityUtc.CompareTo(a.LastActivityUtc);
                 });
@@ -211,11 +272,13 @@ namespace AgUsage.Core
             public DateTime DbMtimeUtc;
             public long WalSize;
             public DateTime WalMtimeUtc;
+            public ulong WalSig;
             public DateTime LatestWriteUtc;
         }
 
         private ProjectActivity BuildProjectActivity(
             CandidateDb c,
+            bool forceFreshDbProbe,
             Dictionary<string, SummaryMeta> summaries,
             Dictionary<string, string> brainIndex,
             Dictionary<string, TokenScanner.SessionQuickStats> sessionStats,
@@ -225,7 +288,7 @@ namespace AgUsage.Core
             SummaryMeta meta;
             summaries.TryGetValue(sid, out meta);
 
-            DbQuickCache quick = ReadDbQuickCached(c);
+            DbQuickCache quick = ReadDbQuickCached(c, forceFreshDbProbe);
 
             BrainCache brain = null;
             string brainDir;
@@ -234,49 +297,51 @@ namespace AgUsage.Core
                 brain = ParseBrainDir(sid, brainDir);
             }
 
+            // ONLY use actual conversation DB/WAL and brain file write times (NEVER state.vscdb tab focus UpdatedUtc!)
             DateTime lastAct = c.LatestWriteUtc;
             if (brain != null)
             {
                 if (brain.TaskMtimeUtc > lastAct) lastAct = brain.TaskMtimeUtc;
                 if (brain.TranscriptMtimeUtc > lastAct) lastAct = brain.TranscriptMtimeUtc;
             }
-            if (meta != null && meta.UpdatedUtc > lastAct)
-                lastAct = meta.UpdatedUtc;
 
-            double ageSec = Math.Max(0, (nowUtc - lastAct).TotalSeconds);
+            DateTime effectiveWrite = UpdateChangeTrack(
+                sid,
+                c.DbSize,
+                c.WalSize,
+                c.WalSig,
+                quick.StepCount,
+                brain != null ? brain.TaskSize : 0,
+                brain != null ? brain.TranscriptSize : 0,
+                lastAct,
+                nowUtc);
 
-            bool hasInProgress = (brain != null && brain.HasInProgressStep)
-                                 || (quick.TotalSteps > 0 && quick.CompletedSteps < quick.TotalSteps);
+            double ageSec = Math.Max(0, (nowUtc - effectiveWrite).TotalSeconds);
 
-            ProjectActivityStatus status;
-            if (ageSec <= RunningRecencySeconds)
-                status = ProjectActivityStatus.Running;
-            else if (meta != null && meta.IsActive && ageSec <= ActiveFlagRecencySeconds)
-                status = ProjectActivityStatus.Running;
-            else if (hasInProgress && ageSec <= InProgressChecklistRecencySeconds)
-                status = ProjectActivityStatus.Running;
-            else if (ageSec <= RecentWindowMinutes * 60)
-                status = ProjectActivityStatus.Recent;
-            else
-                status = ProjectActivityStatus.Idle;
-
-            // Keep overlay focused: only show Running, Recent, or the single most-recent project today
             int completed = 0;
             int total = 0;
+            bool hasInProgress = false;
+
             if (brain != null && brain.TotalSteps > 0)
             {
                 completed = brain.CompletedSteps;
                 total = brain.TotalSteps;
+                hasInProgress = brain.HasInProgressStep;
             }
             else if (quick.TotalSteps > 0)
             {
                 completed = quick.CompletedSteps;
                 total = quick.TotalSteps;
+                hasInProgress = quick.HasInProgressStep;
             }
+
+            ProjectActivityStatus status = ClassifyStatus(quick, brain, completed, total, hasInProgress, ageSec);
+            SetSessionWasRunning(sid, status == ProjectActivityStatus.Running);
 
             string projectName = FirstNonEmpty(
                 meta != null ? meta.ProjectName : "",
                 quick.ProjectName,
+                brain != null ? brain.WorkspaceName : "",
                 "Antigravity " + (string.IsNullOrEmpty(c.Db.Client) ? "Local" : c.Db.Client));
 
             string taskTitle = FirstNonEmpty(
@@ -285,11 +350,7 @@ namespace AgUsage.Core
                 quick.TaskTitle,
                 "Sesión " + ShortId(sid));
 
-            string currentAction = FirstNonEmpty(
-                brain != null ? brain.CurrentAction : "",
-                quick.CurrentAction,
-                meta != null ? meta.CurrentAction : "",
-                status == ProjectActivityStatus.Running ? "Procesando paso…" : "En espera");
+            string currentAction = ResolveActionText(status, brain, quick, meta, completed, total);
 
             long sessTokens = 0;
             string modelDisplay = "";
@@ -316,8 +377,198 @@ namespace AgUsage.Core
                 TotalSteps = total,
                 StepCount = stepCount,
                 SessionTokens = sessTokens,
-                LastActivityUtc = lastAct,
+                LastActivityUtc = effectiveWrite,
             };
+        }
+
+        private static ProjectActivityStatus ClassifyStatus(
+            DbQuickCache quick,
+            BrainCache brain,
+            int completed,
+            int total,
+            bool hasInProgress,
+            double ageSec)
+        {
+            DbStepRunState dbState = quick != null ? quick.LatestStepState : DbStepRunState.Unknown;
+            bool dbTerminal = quick != null && quick.LatestStepIsTerminal;
+            bool allChecklistDone = (total > 0 && completed >= total && !hasInProgress)
+                                    || (brain != null && brain.AllStepsDone);
+            bool transcriptTurnEnded = brain != null && brain.TurnEnded;
+            bool transcriptWaiting = brain != null && brain.WaitingForUser;
+
+            // 1. Explicit Waiting-for-user state (CORTEX_STEP_STATUS_WAITING = 9 or ask_question) -> immediate Waiting
+            if (dbState == DbStepRunState.Waiting || (transcriptWaiting && dbState != DbStepRunState.Running))
+            {
+                return ageSec <= RecentWindowMinutes * 60
+                    ? ProjectActivityStatus.Waiting
+                    : ProjectActivityStatus.Idle;
+            }
+
+            // 2. Explicit completion signals -> IMMEDIATE Completed (0 s delay, NEVER stuck Running!)
+            if (allChecklistDone && dbState != DbStepRunState.Running)
+            {
+                return ageSec <= RecentWindowMinutes * 60
+                    ? ProjectActivityStatus.Completed
+                    : ProjectActivityStatus.Idle;
+            }
+
+            if (dbState == DbStepRunState.Done && dbTerminal)
+            {
+                return ageSec <= RecentWindowMinutes * 60
+                    ? ProjectActivityStatus.Completed
+                    : ProjectActivityStatus.Idle;
+            }
+
+            if (transcriptTurnEnded && dbState != DbStepRunState.Running)
+            {
+                return ageSec <= RecentWindowMinutes * 60
+                    ? ProjectActivityStatus.Completed
+                    : ProjectActivityStatus.Idle;
+            }
+
+            // 3. Explicit Running step in SQLite DB (CORTEX_STEP_STATUS_GENERATING=1 / RUNNING=2)
+            if (dbState == DbStepRunState.Running)
+            {
+                // Cap at 90s to avoid zombie status=2 if Antigravity crashed or was force-killed mid-step
+                if (ageSec <= ExplicitRunningMaxAgeSeconds)
+                    return ProjectActivityStatus.Running;
+                return ageSec <= RecentWindowMinutes * 60
+                    ? ProjectActivityStatus.Recent
+                    : ProjectActivityStatus.Idle;
+            }
+
+            // 4. Non-terminal DONE step (e.g. a tool call just completed; next LLM step usually starts within 1–5s)
+            if (dbState == DbStepRunState.Done)
+            {
+                if (ageSec <= DoneStepGraceSeconds)
+                    return ProjectActivityStatus.Running;
+                return ageSec <= RecentWindowMinutes * 60
+                    ? ProjectActivityStatus.Recent
+                    : ProjectActivityStatus.Idle;
+            }
+
+            // 5. Fallback when no explicit step status column exists (legacy DB or brain-only session):
+            //    tight 10-second active-write window (12s if actively marking a [/] step without turn-end).
+            int fallbackLimit = (hasInProgress && !transcriptTurnEnded)
+                ? FallbackRunningRecencySeconds + 2
+                : FallbackRunningRecencySeconds;
+
+            if (ageSec <= fallbackLimit)
+                return ProjectActivityStatus.Running;
+
+            if (ageSec <= RecentWindowMinutes * 60)
+                return ProjectActivityStatus.Recent;
+
+            return ProjectActivityStatus.Idle;
+        }
+
+        private static string ResolveActionText(
+            ProjectActivityStatus status,
+            BrainCache brain,
+            DbQuickCache quick,
+            SummaryMeta meta,
+            int completed,
+            int total)
+        {
+            if (status == ProjectActivityStatus.Running)
+            {
+                return FirstNonEmpty(
+                    brain != null ? brain.CurrentAction : "",
+                    quick != null ? quick.CurrentAction : "",
+                    meta != null ? meta.CurrentAction : "",
+                    "Procesando paso…");
+            }
+
+            if (status == ProjectActivityStatus.Completed)
+            {
+                return total > 0 && completed >= total
+                    ? "Tarea completada (" + completed + "/" + total + ") · detenido"
+                    : "Tarea finalizada · sistema detenido";
+            }
+
+            if (status == ProjectActivityStatus.Waiting)
+            {
+                return "Esperando tu respuesta o aprobación";
+            }
+
+            // Recent / Idle: NEVER display stale active gerunds ("Ejecutando...", "Analizando...")
+            return "Detenido · sin tareas en ejecución";
+        }
+
+        private bool WasSessionRunning(string sessionId)
+        {
+            lock (_cacheLock)
+            {
+                SessionChangeTrack tr;
+                return _changeTrack.TryGetValue(sessionId, out tr) && tr.WasRunning;
+            }
+        }
+
+        private void SetSessionWasRunning(string sessionId, bool running)
+        {
+            lock (_cacheLock)
+            {
+                SessionChangeTrack tr;
+                if (_changeTrack.TryGetValue(sessionId, out tr))
+                    tr.WasRunning = running;
+            }
+        }
+
+        private DateTime UpdateChangeTrack(
+            string sessionId,
+            long dbSize,
+            long walSize,
+            ulong walSig,
+            int stepCount,
+            long taskSize,
+            long transcriptSize,
+            DateTime fileMtimeUtc,
+            DateTime nowUtc)
+        {
+            lock (_cacheLock)
+            {
+                SessionChangeTrack tr;
+                if (!_changeTrack.TryGetValue(sessionId, out tr))
+                {
+                    tr = new SessionChangeTrack
+                    {
+                        LastDbSize = dbSize,
+                        LastWalSize = walSize,
+                        LastWalSig = walSig,
+                        LastStepCount = stepCount,
+                        LastTaskSize = taskSize,
+                        LastTranscriptSize = transcriptSize,
+                        LastObservedChangeUtc = fileMtimeUtc,
+                    };
+                    _changeTrack[sessionId] = tr;
+                    return fileMtimeUtc;
+                }
+
+                bool changed = tr.LastDbSize != dbSize
+                            || tr.LastWalSize != walSize
+                            || tr.LastWalSig != walSig
+                            || tr.LastStepCount != stepCount
+                            || tr.LastTaskSize != taskSize
+                            || tr.LastTranscriptSize != transcriptSize;
+
+                if (changed)
+                {
+                    tr.LastDbSize = dbSize;
+                    tr.LastWalSize = walSize;
+                    tr.LastWalSig = walSig;
+                    tr.LastStepCount = stepCount;
+                    tr.LastTaskSize = taskSize;
+                    tr.LastTranscriptSize = transcriptSize;
+                    // On NTFS when fileMtime lags behind an actual WAL byte write, use nowUtc!
+                    tr.LastObservedChangeUtc = fileMtimeUtc > nowUtc ? fileMtimeUtc : nowUtc;
+                }
+                else if (fileMtimeUtc > tr.LastObservedChangeUtc)
+                {
+                    tr.LastObservedChangeUtc = fileMtimeUtc;
+                }
+
+                return tr.LastObservedChangeUtc;
+            }
         }
 
         // =========================================================================
@@ -487,12 +738,19 @@ namespace AgUsage.Core
             {
                 target.CompletedSteps = done;
                 target.TotalSteps = total;
-                if (!string.IsNullOrEmpty(inProgress))
-                    target.CurrentAction = inProgress;
-                else if (done < total && !string.IsNullOrEmpty(firstPending))
-                    target.CurrentAction = firstPending;
-                else if (done == total)
+                if (done >= total && !target.HasInProgressStep)
+                {
+                    target.AllStepsDone = true;
                     target.CurrentAction = "Tarea completada (" + done + "/" + total + ")";
+                }
+                else if (!string.IsNullOrEmpty(inProgress))
+                {
+                    target.CurrentAction = inProgress;
+                }
+                else if (done < total && !string.IsNullOrEmpty(firstPending))
+                {
+                    target.CurrentAction = firstPending;
+                }
             }
         }
 
@@ -506,6 +764,18 @@ namespace AgUsage.Core
             hasInProgress = bc.HasInProgressStep;
         }
 
+        public static void ParseTranscriptTail(string tail, out string focus, out int completed, out int total, out bool hasInProgress, out bool turnEnded, out bool waitingForUser)
+        {
+            var bc = new BrainCache();
+            ParseTranscriptTail(tail, bc);
+            focus = bc.CurrentAction;
+            completed = bc.CompletedSteps;
+            total = bc.TotalSteps;
+            hasInProgress = bc.HasInProgressStep;
+            turnEnded = bc.TurnEnded;
+            waitingForUser = bc.WaitingForUser;
+        }
+
         private static void ParseTranscriptTail(string tail, BrainCache target)
         {
             if (string.IsNullOrEmpty(tail)) return;
@@ -517,6 +787,7 @@ namespace AgUsage.Core
             int stepsDone = 0;
             int stepsTotal = 0;
             bool stepsInProgress = false;
+            bool inspectedNewestJson = false;
 
             // Scan from newest line backward
             for (int i = lines.Length - 1; i >= 0; i--)
@@ -524,19 +795,42 @@ namespace AgUsage.Core
                 string line = lines[i].Trim();
                 if (line.Length < 2 || line[0] != '{') continue;
 
+                // Always inspect the VERY LAST valid JSON line to know if the agent turn has finished or is waiting!
+                if (!inspectedNewestJson)
+                {
+                    inspectedNewestJson = true;
+                    try
+                    {
+                        var lastObj = Json.Parse(line) as Dictionary<string, object>;
+                        if (lastObj != null)
+                        {
+                            DetectTranscriptTerminalState(lastObj, line, target);
+                            TryExtractWorkspaceFromJson(lastObj, target);
+                        }
+                    }
+                    catch { }
+                }
+
                 // Quick string filter before full JSON parse (keeps parsing super fast)
                 bool hasSteps = line.IndexOf("update_steps", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool hasFocus = line.IndexOf("update_focus", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool hasToolAction = line.IndexOf("toolAction", StringComparison.OrdinalIgnoreCase) >= 0
                                      || line.IndexOf("task_boundary", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasWorkspace = string.IsNullOrEmpty(target.WorkspaceName) &&
+                                    (line.IndexOf("\"cwd\"", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || line.IndexOf("\"workspace\"", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || line.IndexOf("file:///", StringComparison.OrdinalIgnoreCase) >= 0);
 
-                if (!hasSteps && !hasFocus && !hasToolAction)
+                if (!hasSteps && !hasFocus && !hasToolAction && !hasWorkspace)
                     continue;
 
                 try
                 {
                     var obj = Json.Parse(line) as Dictionary<string, object>;
                     if (obj == null) continue;
+
+                    if (hasWorkspace)
+                        TryExtractWorkspaceFromJson(obj, target);
 
                     if (stepsTotal == 0 && hasSteps)
                     {
@@ -555,7 +849,7 @@ namespace AgUsage.Core
                 }
                 catch { }
 
-                if (stepsTotal > 0 && !string.IsNullOrEmpty(latestFocus))
+                if (stepsTotal > 0 && !string.IsNullOrEmpty(latestFocus) && !string.IsNullOrEmpty(target.WorkspaceName))
                     break;
             }
 
@@ -564,11 +858,70 @@ namespace AgUsage.Core
                 target.CompletedSteps = stepsDone;
                 target.TotalSteps = stepsTotal;
                 target.HasInProgressStep = stepsInProgress;
+                if (stepsDone >= stepsTotal && !stepsInProgress)
+                    target.AllStepsDone = true;
             }
 
             string bestAction = FirstNonEmpty(latestFocus, latestStepTitle, latestToolAction);
             if (!string.IsNullOrEmpty(bestAction))
                 target.CurrentAction = bestAction;
+        }
+
+        private static void DetectTranscriptTerminalState(Dictionary<string, object> obj, string rawLine, BrainCache target)
+        {
+            string type = (FindStringByKey(obj, "type", 0) ?? "").ToLowerInvariant();
+            string role = (FindStringByKey(obj, "role", 0) ?? "").ToLowerInvariant();
+            string tool = (FindStringByKey(obj, "tool", 0) ?? FindStringByKey(obj, "tool_name", 0) ?? FindStringByKey(obj, "name", 0) ?? "").ToLowerInvariant();
+            string status = (FindStringByKey(obj, "status", 0) ?? FindStringByKey(obj, "state", 0) ?? "").ToLowerInvariant();
+            string finishReason = (FindStringByKey(obj, "finishReason", 0) ?? FindStringByKey(obj, "finish_reason", 0) ?? "").ToLowerInvariant();
+
+            // Explicit waiting-for-user signals
+            if (tool == "ask_question" || status == "waiting" || status == "waiting_for_input" || status == "waiting_for_user")
+            {
+                target.WaitingForUser = true;
+                target.TurnEnded = true;
+                return;
+            }
+
+            // Explicit turn-finished / idle signals
+            if (tool == "notify_user"
+                || type == "turn_complete" || type == "final_response" || type == "assistant_final" || type == "idle" || type == "done"
+                || status == "idle" || status == "done" || status == "completed" || status == "finished" || status == "canceled" || status == "cancelled" || status == "error")
+            {
+                // Make sure an update_steps line whose nested step has status:"done" is NOT misclassified if another step is in_progress
+                if (tool != "update_steps" && rawLine.IndexOf("\"in_progress\"", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    target.TurnEnded = true;
+                    return;
+                }
+            }
+
+            // Assistant / model final response without pending tool calls
+            bool isAssistant = role == "assistant" || role == "model";
+            bool hasPendingTools = rawLine.IndexOf("functionCall", StringComparison.OrdinalIgnoreCase) >= 0
+                                   || rawLine.IndexOf("tool_calls", StringComparison.OrdinalIgnoreCase) >= 0
+                                   || rawLine.IndexOf("toolCalls", StringComparison.OrdinalIgnoreCase) >= 0
+                                   || rawLine.IndexOf("tool_use", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if ((isAssistant && !hasPendingTools) || (finishReason == "stop" && !hasPendingTools))
+            {
+                target.TurnEnded = true;
+            }
+        }
+
+        private static void TryExtractWorkspaceFromJson(Dictionary<string, object> obj, BrainCache target)
+        {
+            if (!string.IsNullOrEmpty(target.WorkspaceName)) return;
+            string raw = FindStringByKey(obj, "cwd", 0)
+                         ?? FindStringByKey(obj, "Cwd", 0)
+                         ?? FindStringByKey(obj, "workspace", 0)
+                         ?? FindStringByKey(obj, "workspaceUri", 0);
+            if (!string.IsNullOrEmpty(raw))
+            {
+                string name = ProjectNameFromUri(raw);
+                if (!string.IsNullOrEmpty(name))
+                    target.WorkspaceName = name;
+            }
         }
 
         private static bool ExtractStepsFromJsonTree(object node, out int done, out int total, out string activeTitle, out bool hasInProgress)
@@ -673,19 +1026,23 @@ namespace AgUsage.Core
         }
 
         // =========================================================================
-        // 2) Per-conversation SQLite quick inspect (steps count + latest step)
+        // 2) Per-conversation SQLite quick inspect (steps count + status + latest blob)
         // =========================================================================
 
-        private DbQuickCache ReadDbQuickCached(CandidateDb c)
+        private DbQuickCache ReadDbQuickCached(CandidateDb c, bool forceFreshProbe)
         {
-            lock (_cacheLock)
+            if (!forceFreshProbe)
             {
-                DbQuickCache cached;
-                if (_dbQuickCache.TryGetValue(c.Db.Path, out cached) &&
-                    cached.DbSize == c.DbSize && cached.DbMtimeUtc == c.DbMtimeUtc &&
-                    cached.WalSize == c.WalSize && cached.WalMtimeUtc == c.WalMtimeUtc)
+                lock (_cacheLock)
                 {
-                    return cached;
+                    DbQuickCache cached;
+                    if (_dbQuickCache.TryGetValue(c.Db.Path, out cached) &&
+                        cached.DbSize == c.DbSize && cached.DbMtimeUtc == c.DbMtimeUtc &&
+                        cached.WalSize == c.WalSize && cached.WalMtimeUtc == c.WalMtimeUtc &&
+                        cached.WalSig == c.WalSig)
+                    {
+                        return cached;
+                    }
                 }
             }
 
@@ -695,13 +1052,13 @@ namespace AgUsage.Core
                 DbMtimeUtc = c.DbMtimeUtc,
                 WalSize = c.WalSize,
                 WalMtimeUtc = c.WalMtimeUtc,
+                WalSig = c.WalSig,
             };
 
             try
             {
                 WithReadOnlySqlite(c.Db.Path, conn =>
                 {
-                    // Check steps table
                     bool hasSteps = TableExists(conn, "steps");
                     if (hasSteps)
                     {
@@ -711,16 +1068,35 @@ namespace AgUsage.Core
                                 fresh.StepCount = (int)Math.Min(int.MaxValue, Math.Max(0, st.GetInt64(0)));
                         }
 
-                        // Inspect latest step blob if 'data' column exists
-                        if (ColumnExists(conn, "steps", "data"))
+                        bool hasStatusCol = ColumnExists(conn, "steps", "status");
+                        string blobCol = ColumnExists(conn, "steps", "step_payload")
+                            ? "step_payload"
+                            : (ColumnExists(conn, "steps", "data") ? "data" : null);
+
+                        if (hasStatusCol || blobCol != null)
                         {
-                            using (var st = conn.Prepare("SELECT data FROM steps WHERE data IS NOT NULL ORDER BY idx DESC LIMIT 3"))
+                            string sel = (hasStatusCol ? "status" : "0") + ", " + (blobCol != null ? blobCol : "NULL");
+                            string sql = "SELECT " + sel + " FROM steps ORDER BY idx DESC LIMIT 3";
+                            using (var st = conn.Prepare(sql))
                             {
+                                bool isFirst = true;
                                 while (st.Step())
                                 {
-                                    byte[] blob = st.GetBlob(0);
-                                    if (blob != null && blob.Length > 0)
-                                        InspectStepBlob(blob, fresh);
+                                    long statusVal = hasStatusCol ? st.GetInt64(0) : 0;
+                                    byte[] blob = blobCol != null ? st.GetBlob(1) : null;
+
+                                    if (isFirst)
+                                    {
+                                        if (statusVal > 0)
+                                            fresh.LatestStepState = MapCortexStepStatus((ulong)statusVal);
+                                        if (blob != null && blob.Length > 0)
+                                            InspectStepBlob(blob, fresh, isLatestStep: true);
+                                        isFirst = false;
+                                    }
+                                    else if (blob != null && blob.Length > 0)
+                                    {
+                                        InspectStepBlob(blob, fresh, isLatestStep: false);
+                                    }
                                 }
                             }
                         }
@@ -757,11 +1133,40 @@ namespace AgUsage.Core
             return fresh;
         }
 
-        private static void InspectStepBlob(byte[] blob, DbQuickCache target)
+        internal static DbStepRunState MapCortexStepStatus(ulong status)
+        {
+            // Verified against Antigravity cortex.proto CortexStepStatus:
+            //   1 = GENERATING/PENDING, 2 = RUNNING, 3 = DONE, 4 = ERROR, 5/6 = CANCELED, 9 = WAITING
+            switch (status)
+            {
+                case 1:
+                case 2:
+                    return DbStepRunState.Running;
+                case 9:
+                    return DbStepRunState.Waiting;
+                case 3:
+                case 4:
+                case 5:
+                case 6:
+                    return DbStepRunState.Done;
+                default:
+                    return DbStepRunState.Unknown;
+            }
+        }
+
+        private static void InspectStepBlob(byte[] blob, DbQuickCache target, bool isLatestStep)
         {
             List<ProtoField> fields;
             if (!TryDecodeProtoFields(blob, out fields))
                 return;
+
+            // CortexStep.status is field 4 (tag 0x20) in Antigravity 2.0 / agy step_payload protobuf
+            if (isLatestStep && target.LatestStepState == DbStepRunState.Unknown)
+            {
+                ulong protoStatus = GetFieldVarint(fields, 4);
+                if (protoStatus > 0)
+                    target.LatestStepState = MapCortexStepStatus(protoStatus);
+            }
 
             // StepWrapper.F93 = TaskBoundaryResponse { 1=mode, 2=task_status, 3=task_summary, 4=task_name }
             byte[] tbBytes = GetFieldBytes(fields, 93);
@@ -781,6 +1186,7 @@ namespace AgUsage.Core
             }
 
             // StepWrapper.F5 = TrajectoryStep { 4 = ToolCall { 2=tool_name, 3=arguments_json } }
+            bool foundToolCallInThisStep = false;
             byte[] stepContent = GetFieldBytes(fields, 5);
             if (stepContent != null)
             {
@@ -795,6 +1201,23 @@ namespace AgUsage.Core
                         {
                             string toolName = GetFieldText(tc, 2);
                             string argsJson = GetFieldText(tc, 3);
+                            if (!string.IsNullOrEmpty(toolName))
+                                foundToolCallInThisStep = true;
+
+                            if (isLatestStep)
+                            {
+                                target.LatestStepHasToolCall = foundToolCallInThisStep;
+                                if (string.Equals(toolName, "notify_user", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    target.LatestStepIsTerminal = true;
+                                }
+                                else if (string.Equals(toolName, "ask_question", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (target.LatestStepState == DbStepRunState.Done || target.LatestStepState == DbStepRunState.Unknown)
+                                        target.LatestStepState = DbStepRunState.Waiting;
+                                }
+                            }
+
                             if (!string.IsNullOrEmpty(argsJson) && argsJson[0] == '{')
                             {
                                 try
@@ -809,6 +1232,9 @@ namespace AgUsage.Core
                                             {
                                                 target.CompletedSteps = d;
                                                 target.TotalSteps = t;
+                                                target.HasInProgressStep = inP;
+                                                if (d >= t && !inP && isLatestStep)
+                                                    target.LatestStepIsTerminal = true;
                                                 if (string.IsNullOrEmpty(target.CurrentAction) && !string.IsNullOrEmpty(act))
                                                     target.CurrentAction = act;
                                             }
@@ -833,10 +1259,17 @@ namespace AgUsage.Core
                     }
                 }
             }
+
+            // If latest step has status DONE and contains NO tool call (e.g. final PLANNER_RESPONSE text to user),
+            // treat as terminal so the indicator immediately reflects stopped/completed!
+            if (isLatestStep && target.LatestStepState == DbStepRunState.Done && !foundToolCallInThisStep && tbBytes == null)
+            {
+                target.LatestStepIsTerminal = true;
+            }
         }
 
         // =========================================================================
-        // 3) Optional Antigravity IDE state.vscdb trajectorySummaries reader
+        // 3) Optional Antigravity IDE state.vscdb trajectorySummaries reader (metadata only)
         // =========================================================================
 
         private Dictionary<string, SummaryMeta> LoadIdeSummaries()
@@ -959,7 +1392,7 @@ namespace AgUsage.Core
                         if (sw != null)
                         {
                             var probe = new DbQuickCache();
-                            InspectStepBlob(sw, probe);
+                            InspectStepBlob(sw, probe, isLatestStep: true);
                             meta.CurrentAction = probe.CurrentAction;
                             if (string.IsNullOrEmpty(meta.Title) && !string.IsNullOrEmpty(probe.TaskTitle))
                                 meta.Title = probe.TaskTitle;
@@ -1195,17 +1628,30 @@ namespace AgUsage.Core
                 case "search_web": return "Investigando en la web…";
                 case "invoke_subagent": return "Ejecutando subagente…";
                 case "browser": return "Interactuando con el navegador…";
+                case "notify_user": return "Tarea finalizada · en espera";
+                case "ask_question": return "Esperando tu respuesta…";
                 default: return "Herramienta: " + toolName;
             }
         }
 
-        private static bool TryStat(string dbPath, out long dbSize, out DateTime dbMtimeUtc, out long walSize, out DateTime walMtimeUtc)
+        private static bool TryStat(
+            string dbPath,
+            out long dbSize,
+            out DateTime dbMtimeUtc,
+            out long walSize,
+            out DateTime walMtimeUtc,
+            out ulong walSig)
         {
             walSize = 0;
             walMtimeUtc = DateTime.MinValue;
+            walSig = 0;
             if (!TryStatSingle(dbPath, out dbSize, out dbMtimeUtc))
                 return false;
-            TryStatSingle(dbPath + "-wal", out walSize, out walMtimeUtc);
+            string walPath = dbPath + "-wal";
+            if (TryStatSingle(walPath, out walSize, out walMtimeUtc))
+            {
+                walSig = TokenScanner.ComputeWalSignature(walPath);
+            }
             return true;
         }
 

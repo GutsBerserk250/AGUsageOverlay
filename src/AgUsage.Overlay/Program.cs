@@ -128,7 +128,8 @@ namespace AgUsage.Overlay
 
         private UpdateInfo _latestUpdates = new UpdateInfo();
         private int _updateCheckRunning;
-        private int _topMostSuspendCount;
+        private bool _menuTopMostSuspended;
+        private int _dialogTopMostSuspendCount;
         private bool _exiting;
 
         public OverlayAppContext(bool startInTray, int showExistingMessage)
@@ -147,7 +148,8 @@ namespace AgUsage.Overlay
                 onContextMenuRequested: pt => _tray.ShowContextMenuAt(pt),
                 onToggleMinimize: ToggleMinimize,
                 onHideRequested: HideOverlay,
-                onUpdateBannerClicked: OpenUpdateDialog);
+                onUpdateBannerClicked: OpenUpdateDialog,
+                isTopMostSuspensionAllowed: IsTopMostSuspensionAllowed);
 
             _tray = new TrayController(
                 _settings,
@@ -160,7 +162,9 @@ namespace AgUsage.Overlay
                 onInstallLocalUpdate: InstallLocalUpdate,
                 onConfigureUpdateFeed: ConfigureUpdateFeed,
                 onUpdateAgyCli: OpenUpdateAgyDialog,
-                onSuspendTopMost: SetTopMostSuspended,
+                onMenuSuspendTopMost: SetMenuTopMostSuspended,
+                onDialogSuspendTopMost: SetDialogTopMostSuspended,
+                onResetLayout: ResetLayout,
                 onSettingsChanged: OnSettingsChanged,
                 onExit: ExitApp);
 
@@ -192,27 +196,62 @@ namespace AgUsage.Overlay
             }, null, TimeSpan.FromSeconds(4), AutoUpdateInterval);
         }
 
-        private void SetTopMostSuspended(bool suspend)
+        private bool IsTopMostSuspensionAllowed()
+        {
+            if (_dialogTopMostSuspendCount > 0)
+                return true;
+            if (_tray != null && _tray.IsMenuOpen)
+                return true;
+            // Self-heal stale menu flag if menu closed without firing expected sequence
+            _menuTopMostSuspended = false;
+            return false;
+        }
+
+        private void SetMenuTopMostSuspended(bool suspend)
+        {
+            if (_exiting || _overlay.IsDisposed) return;
+            _menuTopMostSuspended = suspend;
+            SyncTopMostSuspension();
+        }
+
+        private void SetDialogTopMostSuspended(bool suspend)
         {
             if (_exiting || _overlay.IsDisposed) return;
             if (suspend)
-                _topMostSuspendCount++;
+                _dialogTopMostSuspendCount++;
             else
-                _topMostSuspendCount = Math.Max(0, _topMostSuspendCount - 1);
+                _dialogTopMostSuspendCount = Math.Max(0, _dialogTopMostSuspendCount - 1);
+            SyncTopMostSuspension();
+        }
 
-            _overlay.SetTopMostSuspended(_topMostSuspendCount > 0);
+        private void SyncTopMostSuspension()
+        {
+            bool suspend = _menuTopMostSuspended || _dialogTopMostSuspendCount > 0;
+            _overlay.SetTopMostSuspended(suspend);
+        }
+
+        private void ResetLayout()
+        {
+            _settings.ScalePercent = 100;
+            _settings.OverlayWidth = 0;
+            _settings.HasSavedPosition = false;
+            _settings.OverlayX = -1;
+            _settings.OverlayY = -1;
+            SettingsStore.Save(_settings);
+            _overlay.ResetLayoutToDefault();
+            _tray.RefreshMenuChecks();
         }
 
         private void RunWithDialog(Action dialogAction)
         {
-            SetTopMostSuspended(true);
+            SetDialogTopMostSuspended(true);
             try
             {
                 dialogAction();
             }
             finally
             {
-                SetTopMostSuspended(false);
+                SetDialogTopMostSuspended(false);
             }
         }
 

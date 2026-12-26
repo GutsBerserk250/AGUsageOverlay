@@ -1,7 +1,11 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using AgUsage.Core;
 
 namespace AgUsage.Overlay
@@ -23,9 +27,12 @@ namespace AgUsage.Overlay
         private readonly Action _onToggleMinimize;
         private readonly Action _onHideRequested;
         private readonly Action _onUpdateBannerClicked;
+        private readonly Func<bool> _isTopMostSuspensionAllowed;
         private readonly int _showExistingMessage;
         private readonly Action _onShowExistingRequested;
         private readonly Timer _tickTimer;
+        private readonly Timer _topMostWatchdog;
+        private readonly uint _ownPid;
 
         private UsageState _state = new UsageState();
         private Size _currentSize = new Size(368, 300);
@@ -49,6 +56,7 @@ namespace AgUsage.Overlay
         private float _dpiScale = 1f;
         private bool _dirty = true;
         private bool _topMostSuspended;
+        private bool _sessionEventsWired;
 
         public OverlayWindow(
             AppSettings settings,
@@ -58,7 +66,8 @@ namespace AgUsage.Overlay
             Action<Point> onContextMenuRequested,
             Action onToggleMinimize,
             Action onHideRequested,
-            Action onUpdateBannerClicked)
+            Action onUpdateBannerClicked,
+            Func<bool> isTopMostSuspensionAllowed = null)
         {
             _settings = settings ?? new AppSettings();
             _showExistingMessage = showExistingMessage;
@@ -68,6 +77,8 @@ namespace AgUsage.Overlay
             _onToggleMinimize = onToggleMinimize;
             _onHideRequested = onHideRequested;
             _onUpdateBannerClicked = onUpdateBannerClicked;
+            _isTopMostSuspensionAllowed = isTopMostSuspensionAllowed;
+            _ownPid = unchecked((uint)Process.GetCurrentProcess().Id);
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -86,6 +97,18 @@ namespace AgUsage.Overlay
                     RenderNow();
                 }
             };
+
+            // Dedicated Z-order watchdog: guarantees overlay stays above all normal/maximized apps
+            // even after Win+D, Alt+Tab, screen unlock, fullscreen exit, or menu/dialog interactions.
+            _topMostWatchdog = new Timer { Interval = 500 };
+            _topMostWatchdog.Tick += (_, __) => EnsureTopMost(force: false);
+
+            try
+            {
+                SystemEvents.SessionSwitch += OnSessionSwitch;
+                _sessionEventsWired = true;
+            }
+            catch { }
         }
 
         protected override bool ShowWithoutActivation => true;
@@ -107,6 +130,25 @@ namespace AgUsage.Overlay
             }
         }
 
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            if (e.Reason == SessionSwitchReason.SessionUnlock ||
+                e.Reason == SessionSwitchReason.ConsoleConnect ||
+                e.Reason == SessionSwitchReason.RemoteConnect)
+            {
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (!IsDisposed && Visible)
+                            EnsureTopMost(force: true);
+                    }));
+                }
+                catch { }
+            }
+        }
+
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
@@ -123,6 +165,33 @@ namespace AgUsage.Overlay
                 return;
             }
 
+            if (m.Msg == NativeMethods.WM_WINDOWPOSCHANGING)
+            {
+                // Actively block any OS/other-app attempt to demote us out of TopMost while visible & unsuspended.
+                if (Visible && !IsEffectivelySuspended() && m.LParam != IntPtr.Zero)
+                {
+                    try
+                    {
+                        var wp = (NativeMethods.WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(NativeMethods.WINDOWPOS));
+                        if ((wp.flags & NativeMethods.SWP_NOZORDER) == 0 &&
+                            wp.hwndInsertAfter != NativeMethods.HWND_TOPMOST)
+                        {
+                            wp.hwndInsertAfter = NativeMethods.HWND_TOPMOST;
+                            Marshal.StructureToPtr(wp, m.LParam, false);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (m.Msg == NativeMethods.WM_CAPTURECHANGED)
+            {
+                if (_dragging || _resizing != ResizeEdge.None)
+                {
+                    CommitOrCancelPointerOp();
+                }
+            }
+
             if (_showExistingMessage != 0 && m.Msg == _showExistingMessage)
             {
                 try { _onShowExistingRequested?.Invoke(); } catch { }
@@ -137,13 +206,18 @@ namespace AgUsage.Overlay
                 {
                     _dpiScale = newDpi / 96f;
                     _dirty = true;
-                    if (Visible) RenderNow();
+                    if (Visible)
+                    {
+                        RenderNow();
+                        EnsureTopMost(force: true);
+                    }
                 }
             }
 
-            if (m.Msg == NativeMethods.WM_DISPLAYCHANGE)
+            if (m.Msg == NativeMethods.WM_DISPLAYCHANGE || m.Msg == NativeMethods.WM_SETTINGCHANGE)
             {
                 ClampAndMove(Location);
+                if (Visible) EnsureTopMost(force: true);
             }
 
             base.WndProc(ref m);
@@ -156,7 +230,7 @@ namespace AgUsage.Overlay
 
             if (suspended)
             {
-                // Drop overlay below topmost popups/menus/dialogs so right-click menu & dialogs are ALWAYS clickable above it.
+                // Temporarily step below topmost popups/menus/dialogs so right-click menu & dialogs are ALWAYS clickable above it.
                 NativeMethods.SetWindowPos(
                     Handle,
                     NativeMethods.HWND_NOTOPMOST,
@@ -165,8 +239,31 @@ namespace AgUsage.Overlay
             }
             else if (Visible)
             {
-                ReassertTopMost();
+                EnsureTopMost(force: true);
             }
+        }
+
+        private bool IsEffectivelySuspended()
+        {
+            if (!_topMostSuspended)
+                return false;
+
+            // Self-healing safety net: if no menu or dialog is genuinely open anymore,
+            // never allow TopMost to stay stuck suspended.
+            if (_isTopMostSuspensionAllowed != null)
+            {
+                try
+                {
+                    if (!_isTopMostSuspensionAllowed())
+                    {
+                        _topMostSuspended = false;
+                        return false;
+                    }
+                }
+                catch { }
+            }
+
+            return true;
         }
 
         public void SetState(UsageState state)
@@ -192,6 +289,22 @@ namespace AgUsage.Overlay
             if (Visible)
             {
                 RenderNow();
+                EnsureTopMost(force: true);
+            }
+        }
+
+        public void ResetLayoutToDefault()
+        {
+            _hasPositioned = false;
+            _dirty = true;
+            if (IsHandleCreated)
+            {
+                EnsureInitialPosition();
+                if (Visible)
+                {
+                    RenderNow(Location);
+                    EnsureTopMost(force: true);
+                }
             }
         }
 
@@ -203,6 +316,10 @@ namespace AgUsage.Overlay
             }
             _dpiScale = NativeMethods.GetDpiScaleForWindow(Handle);
             EnsureInitialPosition();
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
             if (_dirty || !Visible)
             {
                 RenderNow();
@@ -211,13 +328,15 @@ namespace AgUsage.Overlay
             {
                 base.Show();
             }
-            ReassertTopMost();
+            EnsureTopMost(force: true);
             _tickTimer.Start();
+            _topMostWatchdog.Start();
         }
 
         public void HideOverlay()
         {
             _tickTimer.Stop();
+            _topMostWatchdog.Stop();
             CancelPointerOps();
             if (Visible)
             {
@@ -227,12 +346,95 @@ namespace AgUsage.Overlay
 
         public void ReassertTopMost()
         {
-            if (!IsHandleCreated || _topMostSuspended) return;
+            EnsureTopMost(force: true);
+        }
+
+        public void EnsureTopMost(bool force)
+        {
+            if (!IsHandleCreated || IsDisposed || !Visible) return;
+            if (IsEffectivelySuspended()) return;
+
+            if (WindowState == FormWindowState.Minimized)
+            {
+                try { WindowState = FormWindowState.Normal; } catch { }
+                force = true;
+            }
+
+            if (!force)
+            {
+                long ex = NativeMethods.GetWindowLongPtr(Handle, NativeMethods.GWL_EXSTYLE).ToInt64();
+                bool hasTopMostStyle = (ex & NativeMethods.WS_EX_TOPMOST) != 0;
+                if (hasTopMostStyle && !IsObscuredInZOrder())
+                    return;
+            }
+
             NativeMethods.SetWindowPos(
                 Handle,
                 NativeMethods.HWND_TOPMOST,
                 0, 0, 0, 0,
                 NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
+        }
+
+        private bool IsObscuredInZOrder()
+        {
+            NativeMethods.RECT myRect;
+            if (!NativeMethods.GetWindowRect(Handle, out myRect))
+                return true;
+
+            var clsBuf = new StringBuilder(64);
+            IntPtr cur = NativeMethods.GetWindow(Handle, NativeMethods.GW_HWNDPREV);
+            int guard = 0;
+
+            while (cur != IntPtr.Zero && guard++ < 48)
+            {
+                if (NativeMethods.IsWindowVisible(cur))
+                {
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(cur, out pid);
+                    if (pid != _ownPid)
+                    {
+                        NativeMethods.RECT r;
+                        if (NativeMethods.GetWindowRect(cur, out r) && (r.Right - r.Left) > 0 && (r.Bottom - r.Top) > 0)
+                        {
+                            long otherEx = NativeMethods.GetWindowLongPtr(cur, NativeMethods.GWL_EXSTYLE).ToInt64();
+                            bool otherIsTopMost = (otherEx & NativeMethods.WS_EX_TOPMOST) != 0;
+
+                            // Any non-topmost visible window sitting above us means we lost TopMost band entirely.
+                            if (!otherIsTopMost)
+                                return true;
+
+                            // If another topmost window overlaps our overlay rect, check if it's a normal app/overlay (not OS menu/tooltip/IME/taskbar).
+                            bool intersects = r.Left < myRect.Right && r.Right > myRect.Left &&
+                                              r.Top < myRect.Bottom && r.Bottom > myRect.Top;
+                            if (intersects)
+                            {
+                                clsBuf.Clear();
+                                NativeMethods.GetClassName(cur, clsBuf, clsBuf.Capacity);
+                                string cls = clsBuf.ToString();
+                                if (!IsTransientSystemClass(cls))
+                                    return true;
+                            }
+                        }
+                    }
+                }
+
+                cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDPREV);
+            }
+
+            return false;
+        }
+
+        private static bool IsTransientSystemClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls == "#32768"
+                || cls == "tooltips_class32"
+                || cls == "IME"
+                || cls == "MSCTFIME UI"
+                || cls == "Shell_TrayWnd"
+                || cls == "Shell_SecondaryTrayWnd"
+                || cls == "NotifyIconOverflowWindow"
+                || cls == "TopLevelWindowForOverflowXamlIsland";
         }
 
         private void CancelPointerOps()
@@ -250,6 +452,23 @@ namespace AgUsage.Overlay
             Cursor = Cursors.Default;
         }
 
+        private void CommitOrCancelPointerOp()
+        {
+            bool wasActive = _dragging || _resizing != ResizeEdge.None;
+            _dragging = false;
+            _resizing = ResizeEdge.None;
+            if (Capture) Capture = false;
+            Cursor = Cursors.Default;
+            if (wasActive)
+            {
+                _settings.OverlayX = Location.X;
+                _settings.OverlayY = Location.Y;
+                _settings.HasSavedPosition = true;
+                _onLayoutCommitted?.Invoke();
+                EnsureTopMost(force: true);
+            }
+        }
+
         private void ApplyClickThroughStyle(bool clickThrough)
         {
             if (!IsHandleCreated) return;
@@ -261,8 +480,10 @@ namespace AgUsage.Overlay
             {
                 NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWL_EXSTYLE, new IntPtr(target));
                 NativeMethods.SetWindowPos(
-                    Handle, IntPtr.Zero, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED);
+                    Handle,
+                    IsEffectivelySuspended() ? NativeMethods.HWND_NOTOPMOST : NativeMethods.HWND_TOPMOST,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED | NativeMethods.SWP_NOOWNERZORDER);
             }
         }
 
@@ -315,7 +536,7 @@ namespace AgUsage.Overlay
                     Location = pos;
 
                 PushLayeredBitmap(bmp, pos, _settings.OpacityPercent);
-                ReassertTopMost();
+                EnsureTopMost(force: false);
             }
             finally
             {
@@ -390,7 +611,7 @@ namespace AgUsage.Overlay
             {
                 NativeMethods.SetWindowPos(
                     Handle,
-                    _topMostSuspended ? NativeMethods.HWND_NOTOPMOST : NativeMethods.HWND_TOPMOST,
+                    IsEffectivelySuspended() ? NativeMethods.HWND_NOTOPMOST : NativeMethods.HWND_TOPMOST,
                     clamped.X, clamped.Y, 0, 0,
                     NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
             }
@@ -411,20 +632,17 @@ namespace AgUsage.Overlay
 
         private ResizeEdge HitTestResizeEdge(Point clientPt)
         {
-            if (_settings.ClickThrough) return ResizeEdge.None;
+            if (_settings.ClickThrough || _settings.Minimized) return ResizeEdge.None;
 
             int edge = Math.Max(7, (int)Math.Round(8 * _dpiScale));
             int corner = Math.Max(15, (int)Math.Round(18 * _dpiScale));
             int w = _currentSize.Width;
             int h = _currentSize.Height;
 
-            if (!_settings.Minimized)
-            {
-                if (_resizeGripRect.Contains(clientPt) || (clientPt.X >= w - corner && clientPt.Y >= h - corner))
-                    return ResizeEdge.BottomRight;
-                if (clientPt.X <= corner && clientPt.Y >= h - corner)
-                    return ResizeEdge.BottomLeft;
-            }
+            if (_resizeGripRect.Contains(clientPt) || (clientPt.X >= w - corner && clientPt.Y >= h - corner))
+                return ResizeEdge.BottomRight;
+            if (clientPt.X <= corner && clientPt.Y >= h - corner)
+                return ResizeEdge.BottomLeft;
 
             // Don't hijack header buttons on the top-right edge
             if (_minimizeRect.Contains(clientPt) || _closeRect.Contains(clientPt))
@@ -633,6 +851,7 @@ namespace AgUsage.Overlay
                 _settings.OverlayY = Location.Y;
                 _settings.HasSavedPosition = true;
                 _onLayoutCommitted?.Invoke();
+                EnsureTopMost(force: true);
                 return;
             }
 
@@ -644,6 +863,7 @@ namespace AgUsage.Overlay
                 _settings.OverlayY = Location.Y;
                 _settings.HasSavedPosition = true;
                 _onLayoutCommitted?.Invoke();
+                EnsureTopMost(force: true);
             }
         }
 
@@ -665,6 +885,13 @@ namespace AgUsage.Overlay
         {
             if (disposing)
             {
+                if (_sessionEventsWired)
+                {
+                    try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
+                    _sessionEventsWired = false;
+                }
+                _topMostWatchdog.Stop();
+                _topMostWatchdog.Dispose();
                 _tickTimer.Stop();
                 _tickTimer.Dispose();
             }

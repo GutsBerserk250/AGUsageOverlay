@@ -150,7 +150,7 @@ namespace AgUsage.Core
 
     public static class AppInfo
     {
-        public const string AppVersion = "1.2.0";
+        public const string AppVersion = "1.3.0";
         public const string TestedAgyVersion = "1.5.30";
         public const string OfficialReleasesUrl = "https://antigravity.google/api/releases.json";
     }
@@ -159,7 +159,9 @@ namespace AgUsage.Core
     {
         Idle = 0,
         Recent = 1,
-        Running = 2,
+        Completed = 2,
+        Waiting = 3,
+        Running = 4,
     }
 
     /// <summary>Live status and task progress of a local Antigravity project/conversation.</summary>
