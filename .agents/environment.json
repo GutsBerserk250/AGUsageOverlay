@@ -1,0 +1,3 @@
+{
+  "install": "dir=\"$HOME/.gemini/config/plugins/smart-model-router\" && mkdir -p -- \"$HOME/.gemini/config/plugins\" && [ ! -L \"$dir\" ] && if [ -e \"$dir/.git\" ]; then GIT_TERMINAL_PROMPT=0 git -C \"$dir\" pull --ff-only origin main || true; elif [ ! -e \"$dir\" ]; then GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/GutsBerserk250/smart-model-router.git \"$dir\"; else echo '[WARN] Existe smart-model-router sin .git; se omite sobrescritura.' >&2; fi && if [ -d \"$dir/scripts\" ]; then find \"$dir/scripts\" -maxdepth 1 -type f -name '*.py' -exec chmod +x -- {} +; fi"
+}
