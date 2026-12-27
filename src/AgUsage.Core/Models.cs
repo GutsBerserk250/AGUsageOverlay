@@ -273,7 +273,7 @@ namespace AgUsage.Core
         public bool StartWithWindows { get; set; } = true;
         public bool AutoCheckUpdates { get; set; } = true;
         /// <summary>Optional HTTPS URL for update manifest JSON or GitHub Releases API.</summary>
-        public string UpdateFeedUrl { get; set; } = "";
+        public string UpdateFeedUrl { get; set; } = "https://api.github.com/repos/GutsBerserk250/AGUsageOverlay/releases/latest";
         /// <summary>Optional explicit path to agy.exe; empty = auto-detect.</summary>
         public string AgyPath { get; set; } = "";
         /// <summary>Optional extra history roots (each may contain conversations\ or be it).</summary>
