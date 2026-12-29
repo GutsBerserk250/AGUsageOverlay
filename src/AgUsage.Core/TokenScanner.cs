@@ -339,8 +339,9 @@ namespace AgUsage.Core
         }
 
         /// <summary>
-        /// Fast FNV-1a 64-bit signature over the SQLite WAL header (salt-1/salt-2) and tail bytes.
-        /// Catches in-place WAL writes on Windows NTFS even when FileInfo.Length/LastWriteTimeUtc lag.
+        /// Fast FNV-1a 64-bit signature over the SQLite WAL length, header (salt-1/salt-2),
+        /// intermediate frame samples, and tail bytes. Catches in-place WAL writes on Windows NTFS
+        /// even when FileInfo.Length/LastWriteTimeUtc lag or only middle frames change.
         /// </summary>
         internal static ulong ComputeWalSignature(string walPath)
         {
@@ -352,29 +353,58 @@ namespace AgUsage.Core
                     if (len <= 0) return 0;
 
                     ulong hash = 14695981039346656037UL;
-                    hash ^= (ulong)len;
-                    hash *= 1099511628211UL;
+                    hash = FnvMixUInt64(hash, (ulong)len);
 
-                    byte[] head = new byte[Math.Min(64, (int)len)];
-                    int r1 = fs.Read(head, 0, head.Length);
-                    for (int i = 0; i < r1; i++)
+                    // Small WALs (<= 8 KB, e.g. 1-2 frames): hash every byte in microseconds.
+                    if (len <= 8192)
                     {
-                        hash ^= head[i];
-                        hash *= 1099511628211UL;
+                        byte[] allBuf = new byte[(int)Math.Min(4096, len)];
+                        int r;
+                        while ((r = fs.Read(allBuf, 0, allBuf.Length)) > 0)
+                        {
+                            hash = FnvMixBytes(hash, allBuf, r);
+                        }
+                        return hash;
                     }
 
-                    if (len > 64)
+                    const int SampleSize = 64;
+                    const int MaxMiddleSamples = 5;
+                    byte[] buf = new byte[SampleSize];
+
+                    // Header (includes WAL salt-1/salt-2) and start of file.
+                    int rHead = ReadAtMost(fs, buf, SampleSize);
+                    hash = FnvMixBytes(hash, buf, rHead);
+
+                    long tailPos = len - SampleSize;
+                    long middleSpan = tailPos - SampleSize;
+                    if (middleSpan > 0)
                     {
-                        long tailPos = Math.Max(64, len - 64);
-                        fs.Seek(tailPos, SeekOrigin.Begin);
-                        byte[] tail = new byte[(int)(len - tailPos)];
-                        int r2 = fs.Read(tail, 0, tail.Length);
-                        for (int i = 0; i < r2; i++)
+                        long lastEnd = SampleSize;
+                        for (int s = 1; s <= MaxMiddleSamples; s++)
                         {
-                            hash ^= tail[i];
-                            hash *= 1099511628211UL;
+                            long pos = SampleSize + (middleSpan * s) / (MaxMiddleSamples + 1);
+                            if (pos < lastEnd)
+                                pos = lastEnd;
+                            if (pos >= tailPos)
+                                break;
+                            int toRead = (int)Math.Min(SampleSize, tailPos - pos);
+                            if (toRead <= 0)
+                                break;
+                            fs.Seek(pos, SeekOrigin.Begin);
+                            int rMid = ReadAtMost(fs, buf, toRead);
+                            if (rMid > 0)
+                            {
+                                hash = FnvMixUInt64(hash, (ulong)pos);
+                                hash = FnvMixBytes(hash, buf, rMid);
+                                lastEnd = pos + rMid;
+                            }
                         }
                     }
+
+                    // Tail bytes.
+                    fs.Seek(tailPos, SeekOrigin.Begin);
+                    int rTail = ReadAtMost(fs, buf, SampleSize);
+                    hash = FnvMixBytes(hash, buf, rTail);
 
                     return hash;
                 }
@@ -383,6 +413,36 @@ namespace AgUsage.Core
             {
                 return 0;
             }
+        }
+
+        private static int ReadAtMost(FileStream fs, byte[] buffer, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int read = fs.Read(buffer, total, count - total);
+                if (read <= 0)
+                    break;
+                total += read;
+            }
+            return total;
+        }
+
+        private static ulong FnvMixUInt64(ulong hash, ulong value)
+        {
+            hash ^= value;
+            hash *= 1099511628211UL;
+            return hash;
+        }
+
+        private static ulong FnvMixBytes(ulong hash, byte[] data, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                hash ^= data[i];
+                hash *= 1099511628211UL;
+            }
+            return hash;
         }
 
         private static void AppendEvents(List<TokenUsageEvent> target, List<TokenUsageEvent> source, DateTime cutoff)

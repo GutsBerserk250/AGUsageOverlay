@@ -22,6 +22,8 @@ namespace AgUsage.Core
                 int primary = ErrorCode & 0xFF;
                 return primary == NativeSqlite.SQLITE_BUSY ||
                        primary == NativeSqlite.SQLITE_LOCKED ||
+                       primary == NativeSqlite.SQLITE_READONLY ||
+                       primary == NativeSqlite.SQLITE_IOERR ||
                        primary == NativeSqlite.SQLITE_CANTOPEN;
             }
         }
@@ -36,6 +38,8 @@ namespace AgUsage.Core
         public const int SQLITE_OK = 0;
         public const int SQLITE_BUSY = 5;
         public const int SQLITE_LOCKED = 6;
+        public const int SQLITE_READONLY = 8;
+        public const int SQLITE_IOERR = 10;
         public const int SQLITE_CANTOPEN = 14;
         public const int SQLITE_ROW = 100;
         public const int SQLITE_DONE = 101;

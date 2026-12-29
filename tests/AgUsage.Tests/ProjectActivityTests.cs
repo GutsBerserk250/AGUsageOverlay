@@ -324,5 +324,297 @@ namespace AgUsage.Tests
                 Assert.Contains("Detenido", report.Projects[0].CurrentAction);
             }
         }
+
+        [Fact]
+        public void RealTranscriptFormat_Transitions_RunningWaitingCompletedStopped_AndPreservesHeaderOver128Kb()
+        {
+            using (var tmp = new TempDir())
+            {
+                string logsDir = Path.Combine(tmp.Path, ".gemini", "antigravity", "brain", "sess-real-tr", ".system_generated", "logs");
+                Directory.CreateDirectory(logsDir);
+                string trPath = Path.Combine(logsDir, "transcript.jsonl");
+
+                // Header line with workspaceUris and sender=<parentUuid> (will be pushed > 300 KB before tail)
+                var sb = new System.Text.StringBuilder(360 * 1024);
+                sb.Append("{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",")
+                  .Append("\"workspaceUris\":[\"file:///c%3A/Dev/ProyectoGrande\"],")
+                  .Append("\"content\":\"sender=ae3544ce-5144-494e-9f46-fad0aeac1c9b inicio\"}\n");
+
+                // Pad with > 300 KB (> 128 KB and > 256 KB TranscriptTailBytes) including multi-byte UTF-8 chars
+                string fillerChunk = new string('x', 900) + "óñé…";
+                int step = 1;
+                while (sb.Length < 320 * 1024)
+                {
+                    sb.Append("{\"step_index\":").Append(step++)
+                      .Append(",\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"")
+                      .Append(fillerChunk).Append("\"}\n");
+                }
+
+                // Active PLANNER_RESPONSE with step-level status:"DONE" AND tool_calls (must stay Running!)
+                sb.Append("{\"step_index\":").Append(step++)
+                  .Append(",\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",")
+                  .Append("\"model\":\"gemini-helium-tiered-xhigh\",")
+                  .Append("\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Ejecutando pruebas Fase 1…\\\"\"}}]}\n");
+
+                File.WriteAllText(trPath, sb.ToString(), System.Text.Encoding.UTF8);
+
+                var scanner = new ProjectActivityScanner(tmp.Path, "");
+                DateTime now = DateTime.UtcNow;
+
+                // 1) Running (with workspaceUris preserved from header past 256 KB tail)
+                var rRun = scanner.Scan(now, null, null);
+                Assert.Equal(1, rRun.RunningCount);
+                Assert.Single(rRun.Projects);
+                Assert.Equal(ProjectActivityStatus.Running, rRun.Projects[0].Status);
+                Assert.Equal("ProyectoGrande", rRun.Projects[0].ProjectName);
+                Assert.Equal("Ejecutando pruebas Fase 1…", rRun.Projects[0].CurrentAction);
+                Assert.DoesNotContain("\uFFFD", rRun.Projects[0].CurrentAction);
+                Assert.Contains("Gemini Helium", rRun.Projects[0].ModelDisplay);
+
+                // Intermediate GENERIC (DONE and ERROR), SYSTEM_MESSAGE, USER_INPUT must NEVER mark Completed!
+                File.AppendAllText(trPath,
+                    "{\"step_index\":" + step++ + ",\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"ok\"}\n");
+                var rGenDone = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Equal(ProjectActivityStatus.Running, rGenDone.Projects[0].Status);
+                Assert.Equal("ProyectoGrande", rGenDone.Projects[0].ProjectName);
+
+                File.AppendAllText(trPath,
+                    "{\"step_index\":" + step++ + ",\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"timeout\"}\n");
+                var rGenErr = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Equal(ProjectActivityStatus.Running, rGenErr.Projects[0].Status);
+
+                File.AppendAllText(trPath,
+                    "{\"step_index\":" + step++ + ",\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"msg\"}\n");
+                var rSys = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Equal(ProjectActivityStatus.Running, rSys.Projects[0].Status);
+
+                File.AppendAllText(trPath,
+                    "{\"step_index\":" + step++ + ",\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"sigue\"}\n");
+                var rUser = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Equal(ProjectActivityStatus.Running, rUser.Projects[0].Status);
+
+                // 2) Waiting (ask_question tool_call inside PLANNER_RESPONSE)
+                File.AppendAllText(trPath,
+                    "{\"step_index\":" + step++ + ",\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," +
+                    "\"model\":\"gemini-helium-tiered-xhigh\"," +
+                    "\"tool_calls\":[{\"name\":\"ask_question\",\"args\":{\"question\":\"¿Continuamos?\"}}]}\n");
+                var rWait = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Equal(0, rWait.RunningCount);
+                Assert.Equal(ProjectActivityStatus.Waiting, rWait.Projects[0].Status);
+                Assert.Equal("ProyectoGrande", rWait.Projects[0].ProjectName);
+
+                // 3) Completed (final PLANNER_RESPONSE without tool_calls, even when prose mentions tool_calls/functionCall)
+                File.AppendAllText(trPath,
+                    "{\"step_index\":" + step++ + ",\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," +
+                    "\"model\":\"gemini-helium-tiered-xhigh\"," +
+                    "\"content\":\"Listo, revisé tool_calls y functionCall sin errores.\"}\n");
+                var rDone = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Equal(0, rDone.RunningCount);
+                Assert.Equal(ProjectActivityStatus.Completed, rDone.Projects[0].Status);
+                Assert.False(rDone.Projects[0].IsRunning);
+                Assert.Equal("ProyectoGrande", rDone.Projects[0].ProjectName);
+
+                // 4) Stopped (past RecentWindowMinutes)
+                var rStopped = scanner.Scan(DateTime.UtcNow.AddMinutes(11), null, null);
+                Assert.Equal(0, rStopped.RunningCount);
+                Assert.Equal(ProjectActivityStatus.Idle, rStopped.Projects[0].Status);
+                Assert.Contains("Detenido", rStopped.Projects[0].CurrentAction);
+                Assert.Equal("ProyectoGrande", rStopped.Projects[0].ProjectName);
+            }
+        }
+
+        [Fact]
+        public void ParseTranscriptTail_HandlesRealFormatEdgeCases()
+        {
+            string focus, ws, model;
+            int done, total;
+            bool inProg, turnEnded, waiting;
+
+            // PLANNER_RESPONSE with tool_calls and status:DONE must stay active
+            string plannerTool =
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," +
+                "\"model\":\"gemini-4-hydrogen-tiered-high\"," +
+                "\"tool_calls\":[{\"name\":\"update_focus\",\"args\":{\"focus\":\"\\\"Compilando núcleo\\\"\"}}]}\n";
+            ProjectActivityScanner.ParseTranscriptTail(plannerTool, out focus, out done, out total, out inProg, out turnEnded, out waiting, out ws, out model);
+            Assert.False(turnEnded);
+            Assert.False(waiting);
+            Assert.Equal("Compilando núcleo", focus);
+            Assert.Equal("gemini-4-hydrogen-tiered-high", model);
+
+            // PLANNER_RESPONSE with empty tool_calls:[] and prose mentioning tool_calls is terminal
+            string plannerEmptyTools =
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"," +
+                "\"tool_calls\":[],\"content\":\"No quedaron tool_calls pendientes.\"}\n";
+            ProjectActivityScanner.ParseTranscriptTail(plannerEmptyTools, out focus, out done, out total, out inProg, out turnEnded, out waiting, out ws, out model);
+            Assert.True(turnEnded);
+            Assert.False(waiting);
+
+            // Intermediate steps with DONE/ERROR are never terminal
+            string[] intermediates =
+            {
+                "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"hola\"}\n",
+                "{\"step_index\":4,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"dale\"}\n",
+                "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"resultado\"}\n",
+                "{\"step_index\":6,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"fallo de herramienta\"}\n",
+            };
+            for (int i = 0; i < intermediates.Length; i++)
+            {
+                ProjectActivityScanner.ParseTranscriptTail(intermediates[i], out focus, out done, out total, out inProg, out turnEnded, out waiting, out ws, out model);
+                Assert.False(turnEnded);
+                Assert.False(waiting);
+            }
+        }
+
+        [Fact]
+        public void BrainCache_DetectsInPlaceTailMutationWhenSizeAndMtimeUnchanged()
+        {
+            using (var tmp = new TempDir())
+            {
+                string logsDir = Path.Combine(tmp.Path, ".gemini", "antigravity", "brain", "sess-inplace", ".system_generated", "logs");
+                Directory.CreateDirectory(logsDir);
+                string trPath = Path.Combine(logsDir, "transcript.jsonl");
+
+                string runningLine = "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"abcdefghij1234567890\"}\n";
+                string doneLine = "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"ok\"}\n";
+                // Pad to identical byte length
+                int diff = runningLine.Length - doneLine.Length;
+                Assert.True(diff >= 0);
+                doneLine = doneLine.Replace("\"ok\"", "\"ok" + new string(' ', diff) + "\"");
+                Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(runningLine), System.Text.Encoding.UTF8.GetByteCount(doneLine));
+
+                DateTime fixedTime = DateTime.UtcNow;
+                File.WriteAllText(trPath, runningLine, System.Text.Encoding.UTF8);
+                File.SetLastWriteTimeUtc(trPath, fixedTime);
+
+                var scanner = new ProjectActivityScanner(tmp.Path, "");
+                var r1 = scanner.Scan(fixedTime, null, null);
+                Assert.Equal(ProjectActivityStatus.Running, r1.Projects[0].Status);
+
+                // Overwrite with exact same byte length and exact same mtime
+                File.WriteAllText(trPath, doneLine, System.Text.Encoding.UTF8);
+                File.SetLastWriteTimeUtc(trPath, fixedTime);
+
+                var r2 = scanner.Scan(fixedTime, null, null);
+                Assert.Equal(ProjectActivityStatus.Completed, r2.Projects[0].Status);
+                Assert.Equal(0, r2.RunningCount);
+            }
+        }
+
+        [Fact]
+        public void SqliteSteps_ToolResultStepAfterToolCall_NotMarkedTerminalPrematurely()
+        {
+            using (var tmp = new TempDir())
+            {
+                string convDir = Path.Combine(tmp.Path, ".gemini", "antigravity", "conversations");
+                Directory.CreateDirectory(convDir);
+                string dbPath = Path.Combine(convDir, "sess-tool-res.db");
+
+                // Build StepWrapper.F5 { F4 { F2="run_command" } }
+                var tcWriter = new ProtoWriter();
+                tcWriter.WriteString(2, "run_command");
+                var scWriter = new ProtoWriter();
+                scWriter.WriteMessage(4, tcWriter.ToArray());
+                var step1Writer = new ProtoWriter();
+                step1Writer.WriteVarint(4, 3);
+                step1Writer.WriteMessage(5, scWriter.ToArray());
+
+                using (var conn = TestSqliteDb.Open(dbPath, createSchema: false, walMode: true))
+                {
+                    conn.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);");
+                    conn.Exec("INSERT INTO steps (idx, status, step_payload) VALUES (1, 3, X'" + BitConverter.ToString(step1Writer.ToArray()).Replace("-", "") + "');");
+                    // Step 2: DONE with no tool call right after ToolCall -> tool-result step, NOT terminal
+                    conn.Exec("INSERT INTO steps (idx, status, step_payload) VALUES (2, 3, X'2003');");
+                }
+
+                var scanner = new ProjectActivityScanner(tmp.Path, "");
+                var r = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Single(r.Projects);
+                Assert.Equal(ProjectActivityStatus.Running, r.Projects[0].Status);
+                Assert.Equal(1, r.RunningCount);
+            }
+        }
+
+        [Fact]
+        public void SqliteSteps_IntermediateTranscriptPreventsPrematureDbTerminalCompletion()
+        {
+            using (var tmp = new TempDir())
+            {
+                string convDir = Path.Combine(tmp.Path, ".gemini", "antigravity", "conversations");
+                string logsDir = Path.Combine(tmp.Path, ".gemini", "antigravity", "brain", "sess-db-vs-tr", ".system_generated", "logs");
+                Directory.CreateDirectory(convDir);
+                Directory.CreateDirectory(logsDir);
+
+                string dbPath = Path.Combine(convDir, "sess-db-vs-tr.db");
+                using (var conn = TestSqliteDb.Open(dbPath, createSchema: false, walMode: true))
+                {
+                    conn.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);");
+                    conn.Exec("INSERT INTO steps (idx, status, step_payload) VALUES (1, 3, X'2003');");
+                }
+
+                string trPath = Path.Combine(logsDir, "transcript.jsonl");
+                File.WriteAllText(trPath, "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"tool ok\"}\n");
+
+                var scanner = new ProjectActivityScanner(tmp.Path, "");
+                var r = scanner.Scan(DateTime.UtcNow, null, null);
+                Assert.Single(r.Projects);
+                Assert.Equal(ProjectActivityStatus.Running, r.Projects[0].Status);
+                Assert.Equal(1, r.RunningCount);
+            }
+        }
+
+        [Fact]
+        public void TokenScanner_WalMiddleFrameMutation_InvalidatesCache()
+        {
+            using (var tmp = new TempDir())
+            {
+                string convDir = Path.Combine(tmp.Path, ".gemini", "antigravity", "conversations");
+                Directory.CreateDirectory(convDir);
+                string dbPath = Path.Combine(convDir, "sess-wal-mid.db");
+                string walPath = dbPath + "-wal";
+
+                DateTime now = DateTime.UtcNow;
+                using (var db = TestSqliteDb.Open(dbPath, walMode: true))
+                {
+                    db.Exec("PRAGMA wal_autocheckpoint=0;");
+                    for (int i = 1; i <= 8; i++)
+                    {
+                        string bigLabel = "Gemini Neon " + new string('a', 1500);
+                        byte[] blob = ProtoFixtures.GeneratorBlob(
+                            modelLabel: bigLabel,
+                            usageBlob: ProtoFixtures.ModelUsage(input: 100, totalOut: 50, visibleOut: 50, responseId: "wm-" + i),
+                            timestampUtc: now);
+                        db.InsertGen(i, blob);
+                    }
+
+                    Assert.True(File.Exists(walPath));
+                    Assert.True(new FileInfo(walPath).Length > 8192);
+
+                    DateTime fixedMtime = File.GetLastWriteTimeUtc(walPath);
+                    var scanner = new TokenScanner(tmp.Path);
+
+                    scanner.Scan(now.AddDays(-7), now, WeekMode.Rolling7Days, null);
+                    Assert.Equal(1, scanner.LastReadCount);
+
+                    // Unchanged -> cache hit
+                    scanner.Scan(now.AddDays(-7), now, WeekMode.Rolling7Days, null);
+                    Assert.Equal(0, scanner.LastReadCount);
+
+                    // Mutate 1 byte strictly in the middle (leaving head 64 bytes, tail 64 bytes, length, and mtime identical)
+                    using (var fs = new FileStream(walPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        long mid = fs.Length / 2;
+                        fs.Seek(mid, SeekOrigin.Begin);
+                        int b = fs.ReadByte();
+                        fs.Seek(mid, SeekOrigin.Begin);
+                        fs.WriteByte((byte)(b ^ 0xFF));
+                        fs.Flush();
+                    }
+                    File.SetLastWriteTimeUtc(walPath, fixedMtime);
+
+                    scanner.Scan(now.AddDays(-7), now, WeekMode.Rolling7Days, null);
+                    Assert.Equal(1, scanner.LastReadCount);
+                }
+            }
+        }
     }
 }

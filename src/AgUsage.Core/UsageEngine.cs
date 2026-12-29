@@ -17,6 +17,8 @@ namespace AgUsage.Core
         private static readonly TimeSpan MinQuotaSpacing = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan OverlayShownThreshold = TimeSpan.FromSeconds(15);
         private static readonly TimeSpan TokenDebounceDelay = TimeSpan.FromMilliseconds(350);
+        private static readonly long MinWatcherRebuildTicks = TimeSpan.FromSeconds(5).Ticks;
+        private const int WatcherInternalBufferBytes = 64 * 1024;
 
         private readonly object _stateLock = new object();
         private readonly object _watcherLock = new object();
@@ -39,6 +41,7 @@ namespace AgUsage.Core
         private int _tokenRunning;
         private int _tokenPending;
         private int _disposed;
+        private long _lastWatcherRebuildUtcTicks;
         private bool _started;
         private bool _hasCompletedFirstScan;
         private long _lastObservedTotalTokens = -1;
@@ -400,18 +403,22 @@ namespace AgUsage.Core
         private static string BuildActivityFingerprint(ActivityReport act)
         {
             if (act == null || act.Projects == null || act.Projects.Count == 0)
-                return "0";
-            var sb = new System.Text.StringBuilder(128);
-            sb.Append(act.RunningCount);
-            int max = Math.Min(act.Projects.Count, 4);
-            for (int i = 0; i < max; i++)
+                return "0:0";
+            var sb = new System.Text.StringBuilder(256);
+            sb.Append(act.RunningCount).Append(':').Append(act.Projects.Count);
+            for (int i = 0; i < act.Projects.Count; i++)
             {
                 var p = act.Projects[i];
+                if (p == null) continue;
                 sb.Append('|').Append(p.SessionId)
                   .Append(':').Append((int)p.Status)
+                  .Append(':').Append(p.ProjectName)
+                  .Append(':').Append(p.TaskTitle)
+                  .Append(':').Append(p.ModelDisplay)
                   .Append(':').Append(p.CompletedSteps).Append('/').Append(p.TotalSteps)
                   .Append(':').Append(p.StepCount)
                   .Append(':').Append(p.SessionTokens)
+                  .Append(':').Append(p.LastActivityUtc.Ticks)
                   .Append(':').Append(p.CurrentAction);
             }
             return sb.ToString();
@@ -486,6 +493,7 @@ namespace AgUsage.Core
                         var fsw = new FileSystemWatcher(dirs[i], "*.db*")
                         {
                             IncludeSubdirectories = false,
+                            InternalBufferSize = WatcherInternalBufferBytes,
                             NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime,
                             EnableRaisingEvents = true,
                         };
@@ -493,6 +501,7 @@ namespace AgUsage.Core
                         fsw.Created += OnHistoryFileEvent;
                         fsw.Deleted += OnHistoryFileEvent;
                         fsw.Renamed += OnHistoryFileRenamed;
+                        fsw.Error += OnWatcherError;
                         _watchers.Add(fsw);
                     }
                     catch { }
@@ -507,12 +516,14 @@ namespace AgUsage.Core
                         var bfsw = new FileSystemWatcher(brainDirs[i])
                         {
                             IncludeSubdirectories = true,
+                            InternalBufferSize = WatcherInternalBufferBytes,
                             NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
                             EnableRaisingEvents = true,
                         };
                         bfsw.Changed += OnHistoryFileEvent;
                         bfsw.Created += OnHistoryFileEvent;
                         bfsw.Renamed += OnHistoryFileRenamed;
+                        bfsw.Error += OnWatcherError;
                         _watchers.Add(bfsw);
                     }
                     catch { }
@@ -526,11 +537,13 @@ namespace AgUsage.Core
                         _parentWatcher = new FileSystemWatcher(parentGemini)
                         {
                             IncludeSubdirectories = false,
+                            InternalBufferSize = WatcherInternalBufferBytes,
                             NotifyFilter = NotifyFilters.DirectoryName,
                             EnableRaisingEvents = true,
                         };
                         _parentWatcher.Created += OnParentDirEvent;
                         _parentWatcher.Renamed += OnParentDirRenamed;
+                        _parentWatcher.Error += OnParentWatcherError;
                     }
                     catch
                     {
@@ -548,6 +561,47 @@ namespace AgUsage.Core
         private void OnHistoryFileRenamed(object sender, RenamedEventArgs e)
         {
             ScheduleDebouncedTokenRescan();
+        }
+
+        private void OnWatcherError(object sender, ErrorEventArgs e)
+        {
+            SafeTimerCallback(() =>
+            {
+                ScheduleDebouncedTokenRescan();
+                TryThrottledWatcherRebuild(e != null ? e.GetException() : null);
+            });
+        }
+
+        private void OnParentWatcherError(object sender, ErrorEventArgs e)
+        {
+            SafeTimerCallback(() =>
+            {
+                ScheduleDebouncedTokenRescan();
+                TryThrottledWatcherRebuild(e != null ? e.GetException() : null);
+            });
+        }
+
+        private void TryThrottledWatcherRebuild(Exception ex)
+        {
+            if (_disposed != 0)
+                return;
+            // Buffer overflows drop individual notifications but keep the handle alive;
+            // triggering a rescan recovers missed events without churning watchers.
+            if (ex is InternalBufferOverflowException)
+                return;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prevTicks = Interlocked.Read(ref _lastWatcherRebuildUtcTicks);
+            if (prevTicks != 0 && nowTicks - prevTicks < MinWatcherRebuildTicks)
+                return;
+            if (Interlocked.CompareExchange(ref _lastWatcherRebuildUtcTicks, nowTicks, prevTicks) != prevTicks)
+                return;
+
+            Task.Run(() =>
+            {
+                if (_disposed == 0)
+                    SafeTimerCallback(RebuildWatchers);
+            });
         }
 
         private void OnParentDirEvent(object sender, FileSystemEventArgs e)
