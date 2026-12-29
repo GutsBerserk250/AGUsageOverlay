@@ -1,6 +1,6 @@
 # ESTADO_PROYECTO — AG Usage Overlay v1.3.0
 
-**Actualizado:** 2026-12-26
+**Actualizado:** 2026-12-29
 **Estado:** Liberada versión **v1.3.0** con corrección definitiva de ventana siempre encima (*TopMost* blindado con watchdog Z-order), detección en tiempo real de proyectos **en ejecución / esperando / finalizado / detenido**, respaldo completo en **GitHub + Google Drive organizado**, y **actualización en 1 clic** configurada vía GitHub Releases API.
 
 ## Repositorio GitHub y actualización en 1 clic
@@ -13,6 +13,7 @@
 
 ## Estructura en Google Drive (`Antigravity_Proyectos/AGUsageOverlay` — ID `12QjReGqqan2V1Hw6r2n-Y9k1Ez3FGy17`)
 - `ESTADO_PROYECTO.md` (`1UIN8mo8kAaxOCJLM56-1DiKzInV6SRuY`)
+- `AGENTS.md` (`1sxk0R-kp-0dqW9Oivk4n3hIafDo4Qg67`)
 - **`01_Codigo_Fuente/`** (`12rdvExXjPFG2HRO7XKqeoMnFTbHnhZX2`):
   - `AGUsageOverlay_src_v1.3.0.zip` (`1UwNx2t1KXe8sX3Eqttr1SaaehsRmT1og`, 229.8 KB) — código fuente limpio (sin `bin`/`obj`/`dist`)
   - `AGUsageOverlay_repo_v1.3.0.bundle` (`18xytJEX8CTwIBNRTX-qDDZvEjuuZ03Jx`, 245.2 KB) — historial completo de Git + tags
@@ -34,3 +35,8 @@
 - `dotnet build` (`net48` + `net8.0`) y `installer/build.sh`: 0 errores, 0 advertencias.
 - `dotnet test tests/AgUsage.Tests -c Release`: **74/74 aprobadas** (re-ejecutado tras configurar `UpdateFeedUrl`).
 - Wine QA X11 (`qa130_*`, `diag_*`): transición en tiempo real Running → Completed, arrastre, minimizado/restaurado y menú clic derecho, cero `error.log`.
+
+## Configuración del entorno (sincronizada 2026-12-29)
+- `AGENTS.md` alineado a **`smart-model-router v2.3.0`** (Piloto Automático 5 patrones, escalera 6 peldaños, badge `non_direct`, `Command Guardrail`, Security Gate y reglas no-programador) y **`antigravity-skills v2.0.1`** (22 skills / 6 categorías, `ingenieria-software-cero-crasheos`, `seguridad-desarrollo-y-auditoria`, modo híbrido de `respaldo-automatico-aprendizajes`).
+- `.agents/environment.json` validado idéntico a `.agents/environment.json.template` (`v2.3.0`); clona automáticamente `smart-model-router v2.3.0` en Remote Agents.
+- Mantenimiento exclusivo de configuración y respaldos (código fuente y binarios `v1.3.0` sin modificaciones).
