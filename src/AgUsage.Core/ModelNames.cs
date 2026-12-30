@@ -93,16 +93,73 @@ namespace AgUsage.Core
             {
                 { "gemini-internal-model", "Gemini (interno)" },
                 { "gemini-4-argon", "Gemini 4 Argon" },
+                { "gemini-4-argon-tiered-low", "Gemini 4 Argon (Low)" },
+                { "gemini-4-argon-tiered-medium", "Gemini 4 Argon (Medium)" },
+                { "gemini-4-argon-tiered-high", "Gemini 4 Argon (High)" },
+                { "gemini-4-argon-tiered-xhigh", "Gemini 4 Argon (XHigh)" },
+                { "gemini-argon", "Gemini Argon" },
+                { "gemini-argon-low", "Gemini Argon (Low)" },
+                { "gemini-argon-medium", "Gemini Argon (Medium)" },
+                { "gemini-argon-high", "Gemini Argon (High)" },
+                { "gemini-argon-xhigh", "Gemini Argon (XHigh)" },
                 { "gemini-4-neon", "Gemini 4 Neon" },
+                { "gemini-4-neon-tiered-low", "Gemini 4 Neon (Low)" },
+                { "gemini-4-neon-tiered-medium", "Gemini 4 Neon (Medium)" },
+                { "gemini-4-neon-tiered-high", "Gemini 4 Neon (High)" },
+                { "gemini-4-neon-tiered-xhigh", "Gemini 4 Neon (XHigh)" },
                 { "gemini-neon", "Gemini Neon" },
+                { "gemini-neon-low", "Gemini Neon (Low)" },
+                { "gemini-neon-medium", "Gemini Neon (Medium)" },
+                { "gemini-neon-high", "Gemini Neon (High)" },
+                { "gemini-neon-xhigh", "Gemini Neon (XHigh)" },
+                { "gemini-neon-tiered-low", "Gemini Neon (Low)" },
+                { "gemini-neon-tiered-medium", "Gemini Neon (Medium)" },
+                { "gemini-neon-tiered-high", "Gemini Neon (High)" },
+                { "gemini-neon-tiered-xhigh", "Gemini Neon (XHigh)" },
                 { "gemini-4-helium", "Gemini 4 Helium" },
+                { "gemini-4-helium-tiered-low", "Gemini 4 Helium (Low)" },
+                { "gemini-4-helium-tiered-medium", "Gemini 4 Helium (Medium)" },
+                { "gemini-4-helium-tiered-high", "Gemini 4 Helium (High)" },
+                { "gemini-4-helium-tiered-xhigh", "Gemini 4 Helium (XHigh)" },
                 { "gemini-helium", "Gemini Helium" },
+                { "gemini-helium-extra-low", "Gemini Helium (Extra Low)" },
+                { "gemini-helium-low", "Gemini Helium (Low)" },
+                { "gemini-helium-medium", "Gemini Helium (Medium)" },
+                { "gemini-helium-high", "Gemini Helium (High)" },
+                { "gemini-helium-xhigh", "Gemini Helium (XHigh)" },
+                { "gemini-helium-tiered-extra-low", "Gemini Helium (Extra Low)" },
+                { "gemini-helium-tiered-low", "Gemini Helium (Low)" },
+                { "gemini-helium-tiered-medium", "Gemini Helium (Medium)" },
+                { "gemini-helium-tiered-high", "Gemini Helium (High)" },
+                { "gemini-helium-tiered-xhigh", "Gemini Helium (XHigh)" },
                 { "gemini-4-carbon", "Gemini 4 Carbon" },
+                { "gemini-4-carbon-tiered-low", "Gemini 4 Carbon (Low)" },
+                { "gemini-4-carbon-tiered-medium", "Gemini 4 Carbon (Medium)" },
+                { "gemini-4-carbon-tiered-high", "Gemini 4 Carbon (High)" },
+                { "gemini-4-carbon-tiered-xhigh", "Gemini 4 Carbon (XHigh)" },
                 { "gemini-carbon", "Gemini Carbon" },
+                { "gemini-carbon-low", "Gemini Carbon (Low)" },
+                { "gemini-carbon-medium", "Gemini Carbon (Medium)" },
+                { "gemini-carbon-high", "Gemini Carbon (High)" },
+                { "gemini-carbon-xhigh", "Gemini Carbon (XHigh)" },
+                { "gemini-carbon-tiered-low", "Gemini Carbon (Low)" },
+                { "gemini-carbon-tiered-medium", "Gemini Carbon (Medium)" },
+                { "gemini-carbon-tiered-high", "Gemini Carbon (High)" },
+                { "gemini-carbon-tiered-xhigh", "Gemini Carbon (XHigh)" },
                 { "gemini-4-hydrogen", "Gemini 4 Hydrogen" },
+                { "gemini-4-hydrogen-tiered-low", "Gemini 4 Hydrogen (Low)" },
+                { "gemini-4-hydrogen-tiered-medium", "Gemini 4 Hydrogen (Medium)" },
                 { "gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen (High)" },
                 { "gemini-4-hydrogen-tiered-xhigh", "Gemini 4 Hydrogen (XHigh)" },
                 { "gemini-hydrogen", "Gemini Hydrogen" },
+                { "gemini-hydrogen-low", "Gemini Hydrogen (Low)" },
+                { "gemini-hydrogen-medium", "Gemini Hydrogen (Medium)" },
+                { "gemini-hydrogen-high", "Gemini Hydrogen (High)" },
+                { "gemini-hydrogen-xhigh", "Gemini Hydrogen (XHigh)" },
+                { "gemini-hydrogen-tiered-low", "Gemini Hydrogen (Low)" },
+                { "gemini-hydrogen-tiered-medium", "Gemini Hydrogen (Medium)" },
+                { "gemini-hydrogen-tiered-high", "Gemini Hydrogen (High)" },
+                { "gemini-hydrogen-tiered-xhigh", "Gemini Hydrogen (XHigh)" },
                 { "gemini-3.8-flash", "Gemini 3.8 Flash" },
                 { "gemini-3.8-flash-high", "Gemini 3.8 Flash (High)" },
                 { "gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)" },
@@ -146,6 +203,7 @@ namespace AgUsage.Core
                 { "claude-3-5-sonnet", "Claude 3.5 Sonnet" },
                 { "claude-3-5-haiku", "Claude 3.5 Haiku" },
                 { "claude-3-opus", "Claude 3 Opus" },
+                { "gpt-oss-120b", "GPT-OSS 120B" },
                 { "gpt-oss-120b-medium", "GPT-OSS 120B (Medium)" },
             };
 
@@ -364,6 +422,139 @@ namespace AgUsage.Core
             return GeminiFlashPricingAlias(variant) != null ? variant : null;
         }
 
+        private static readonly string[] TierRawSuffixes =
+        {
+            "-tiered-extra-low", "-tiered-xhigh", "-tiered-high", "-tiered-medium", "-tiered-low",
+            "-extra-low", "-xhigh", "-high", "-medium", "-low"
+        };
+
+        private static readonly string[] TierPrettyLabels =
+        {
+            "Extra Low", "XHigh", "High", "Medium", "Low",
+            "Extra Low", "XHigh", "High", "Medium", "Low"
+        };
+
+        /// <summary>
+        /// Splits a raw model identifier (e.g. "gemini-helium-tiered-xhigh") or display name
+        /// (e.g. "Gemini Helium (XHigh)") into its clean base model display name and real reasoning tier.
+        /// Never invents a tier when none is present in the input (returns empty tier string).
+        /// Non-tier qualifiers such as "(Preview)", "(Thinking)" or "(interno)" stay in baseModel.
+        /// </summary>
+        public static void SplitBaseAndTier(string rawOrDisplay, out string baseModel, out string tier)
+        {
+            baseModel = "";
+            tier = "";
+            if (string.IsNullOrWhiteSpace(rawOrDisplay))
+                return;
+
+            string trimmed = rawOrDisplay.Trim();
+
+            // 1. Check trailing parenthetical tier on display names (e.g. "Gemini Helium (Low)").
+            if (trimmed.EndsWith(")", StringComparison.Ordinal))
+            {
+                int openIdx = trimmed.LastIndexOf(" (", StringComparison.Ordinal);
+                if (openIdx > 0)
+                {
+                    string parenContent = trimmed.Substring(openIdx + 2, trimmed.Length - openIdx - 3).Trim();
+                    string prettyTier;
+                    if (TryParseTierToken(parenContent, out prettyTier))
+                    {
+                        string basePart = trimmed.Substring(0, openIdx).Trim();
+                        baseModel = FormatBaseOnly(basePart);
+                        tier = prettyTier;
+                        return;
+                    }
+                }
+            }
+
+            // 2. Check explicit raw tier suffixes directly (preserves real "-low" even when Normalize remaps it).
+            for (int i = 0; i < TierRawSuffixes.Length; i++)
+            {
+                string suf = TierRawSuffixes[i];
+                if (trimmed.Length > suf.Length && trimmed.EndsWith(suf, StringComparison.OrdinalIgnoreCase))
+                {
+                    string basePart = trimmed.Substring(0, trimmed.Length - suf.Length).Trim();
+                    if (basePart.Length > 0 && basePart.IndexOf(' ') < 0)
+                    {
+                        baseModel = FormatBaseOnly(basePart);
+                        tier = TierPrettyLabels[i];
+                        return;
+                    }
+                }
+            }
+
+            // 3. Preserve already-formatted fallback strings verbatim (e.g. "Modelo desconocido", "Modelo m999").
+            if (trimmed.StartsWith("Modelo ", StringComparison.OrdinalIgnoreCase))
+            {
+                baseModel = trimmed;
+                tier = "";
+                return;
+            }
+
+            // 4. Normalize placeholders / legacy IDs (e.g. "model_placeholder_m298" -> "gemini-3.7-flash-high").
+            string normalized = NormalizeLabel(trimmed) ?? trimmed;
+            for (int i = 0; i < TierRawSuffixes.Length; i++)
+            {
+                string suf = TierRawSuffixes[i];
+                if (normalized.Length > suf.Length && normalized.EndsWith(suf, StringComparison.OrdinalIgnoreCase))
+                {
+                    string basePart = normalized.Substring(0, normalized.Length - suf.Length).Trim();
+                    if (basePart.Length > 0)
+                    {
+                        baseModel = Display(basePart);
+                        tier = TierPrettyLabels[i];
+                        return;
+                    }
+                }
+            }
+
+            // 5. No reasoning tier present: return clean display name and empty tier (never invent one).
+            baseModel = Display(normalized);
+            tier = "";
+        }
+
+        private static string FormatBaseOnly(string rawOrDisplayBase)
+        {
+            if (string.IsNullOrWhiteSpace(rawOrDisplayBase))
+                return "";
+            string t = rawOrDisplayBase.Trim();
+            if (t.StartsWith("Modelo ", StringComparison.OrdinalIgnoreCase))
+                return t;
+            string norm = NormalizeLabel(t) ?? t;
+            return Display(norm);
+        }
+
+        internal static bool TryParseTierToken(string token, out string prettyTier)
+        {
+            prettyTier = "";
+            if (string.IsNullOrWhiteSpace(token))
+                return false;
+            string t = token.Trim().ToLowerInvariant().Replace('_', ' ').Replace('-', ' ');
+            switch (t)
+            {
+                case "extra low":
+                case "extralow":
+                    prettyTier = "Extra Low";
+                    return true;
+                case "low":
+                    prettyTier = "Low";
+                    return true;
+                case "medium":
+                case "med":
+                    prettyTier = "Medium";
+                    return true;
+                case "high":
+                    prettyTier = "High";
+                    return true;
+                case "xhigh":
+                case "x high":
+                    prettyTier = "XHigh";
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         public static string Display(string normalized)
         {
             if (string.IsNullOrWhiteSpace(normalized))
@@ -388,8 +579,16 @@ namespace AgUsage.Core
 
             string suffixLabel = null;
             string core = key;
-            string[] suffixes = { "-extra-low", "-xhigh", "-high", "-medium", "-low", "-thinking", "-preview" };
-            string[] prettySuffixes = { "Extra Low", "XHigh", "High", "Medium", "Low", "Thinking", "Preview" };
+            string[] suffixes =
+            {
+                "-tiered-extra-low", "-tiered-xhigh", "-tiered-high", "-tiered-medium", "-tiered-low",
+                "-extra-low", "-xhigh", "-high", "-medium", "-low", "-thinking", "-preview"
+            };
+            string[] prettySuffixes =
+            {
+                "Extra Low", "XHigh", "High", "Medium", "Low",
+                "Extra Low", "XHigh", "High", "Medium", "Low", "Thinking", "Preview"
+            };
             for (int i = 0; i < suffixes.Length; i++)
             {
                 if (core.EndsWith(suffixes[i], StringComparison.OrdinalIgnoreCase))

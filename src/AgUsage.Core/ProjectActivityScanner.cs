@@ -24,11 +24,12 @@ namespace AgUsage.Core
         private const int FallbackRunningRecencySeconds = 10; // When no explicit step status column exists
         private const int HotDbBypassWindowSeconds = 120;     // Always probe top hot DBs directly on NTFS WAL
         private const int RecentWindowMinutes = 10;
-        private const int MaxInspectedConversations = 8;
-        private const int MaxHotDbProbes = 6;
+        private const int MaxInspectedConversations = 16;
+        private const int MaxHotDbProbes = 8;
         private const int TranscriptTailBytes = 256 * 1024;
         private const int TranscriptHeaderBytes = 64 * 1024;
         private const int TranscriptHeaderHashBytes = 4096;
+        private const int MaxFullTranscriptSubagentScanBytes = 2 * 1024 * 1024;
         private const int BrainSignatureSampleBytes = 512;
 
         private static readonly Regex CheckboxRegex = new Regex(
@@ -38,8 +39,14 @@ namespace AgUsage.Core
             @"file:///[^\x00-\x1F""'<>\]\)\s]{2,260}",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex SenderUuidRegex = new Regex(
-            @"\bsender=([0-9a-fA-F][0-9a-fA-F-]{7,63})\b",
+            @"\bsender=([A-Za-z0-9][A-Za-z0-9_-]*-[A-Za-z0-9_-]+|[0-9a-fA-F]{8,64})\b",
             RegexOptions.Compiled);
+        private static readonly Regex CreatedSubagentIdRegex = new Regex(
+            "\"conversationId\"\\s*:\\s*\"([A-Za-z0-9][A-Za-z0-9_-]{5,63})\"",
+            RegexOptions.Compiled);
+        private static readonly Regex UserSettingsModelRegex = new Regex(
+            @"changed setting\s+`?Model Selection`?\s+from\s+.+?\s+to\s+(.+?)(?:\.\s+(?:No need|If |Please )|\.(?=\s|$)|</USER_SETTINGS_CHANGE>|\r|\n)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex WorkspaceUriFieldRegex = new Regex(
             "\"workspace(?:_?uris?)\"\\s*:\\s*(?:\\[\\s*)?\"([^\"]+)\"",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -124,6 +131,7 @@ namespace AgUsage.Core
             public string WorkspaceName = "";
             public string ParentSessionId = "";
             public string InitialModelRaw = "";
+            public string InitialSettingsModelRaw = "";
         }
 
         private sealed class BrainCache
@@ -137,6 +145,8 @@ namespace AgUsage.Core
             public string WorkspaceName = "";
             public string ParentSessionId = "";
             public string ModelRaw = "";
+            public string SettingsModelRaw = "";
+            public bool SettingsModelIsNewer;
             public string TaskTitle = "";
             public string CurrentAction = "";
             public int CompletedSteps;
@@ -147,6 +157,29 @@ namespace AgUsage.Core
             public bool WaitingForUser;
             public bool HasPendingToolCall;
             public bool LatestStepIsIntermediate;
+            public Dictionary<string, string> SubagentLinks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        private sealed class RawSessionNode
+        {
+            public string SessionId = "";
+            public string ParentSessionId = "";
+            public string SubagentRole = "";
+            public string ProjectName = "";
+            public bool HasRealProjectName;
+            public string TaskTitle = "";
+            public string CurrentAction = "";
+            public string Client = "";
+            public string BaseModelDisplay = "";
+            public string TierDisplay = "";
+            public string FullModelDisplay = "";
+            public ProjectActivityStatus Status = ProjectActivityStatus.Idle;
+            public int CompletedSteps;
+            public int TotalSteps;
+            public int StepCount;
+            public long SessionTokens;
+            public DateTime LastActivityUtc;
+            public Dictionary<string, string> SubagentLinks;
         }
 
         public ProjectActivityScanner()
@@ -207,6 +240,7 @@ namespace AgUsage.Core
                 int limit = Math.Min(candidates.Count, MaxInspectedConversations);
                 var brainIndex = DiscoverBrainDirectories(_homeDir);
                 var seenSessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var rawNodes = new List<RawSessionNode>(limit + 8);
                 int hotProbesUsed = 0;
 
                 for (int i = 0; i < limit; i++)
@@ -219,9 +253,9 @@ namespace AgUsage.Core
                                  ((now - c.LatestWriteUtc).TotalSeconds <= HotDbBypassWindowSeconds || WasSessionRunning(c.Db.SessionId));
                     if (isHot) hotProbesUsed++;
 
-                    var proj = BuildProjectActivity(c, isHot, summaries, brainIndex, sessionStats, now);
-                    if (proj != null)
-                        report.Projects.Add(proj);
+                    var node = BuildRawNodeFromDb(c, isHot, summaries, brainIndex, sessionStats, now);
+                    if (node != null)
+                        rawNodes.Add(node);
                 }
 
                 // Also check brain-only active/recent sessions (e.g. fresh task.md / transcript before DB flush)
@@ -234,55 +268,43 @@ namespace AgUsage.Core
                     if (latestBrain == DateTime.MinValue || (now - latestBrain).TotalMinutes > RecentWindowMinutes)
                         continue;
 
-                    SummaryMeta meta;
-                    summaries.TryGetValue(kv.Key, out meta);
-                    DateTime effectiveWrite = UpdateChangeTrack(kv.Key, 0, 0, 0, 0, brain.TaskSize, brain.TaskSig, brain.TranscriptSize, brain.TranscriptSig, latestBrain, now);
-                    double ageSec = Math.Max(0, (now - effectiveWrite).TotalSeconds);
-
-                    var status = ClassifyStatus(
-                        quick: null,
-                        brain: brain,
-                        completed: brain.CompletedSteps,
-                        total: brain.TotalSteps,
-                        hasInProgress: brain.HasInProgressStep,
-                        ageSec: ageSec);
-
-                    SetSessionWasRunning(kv.Key, status == ProjectActivityStatus.Running);
-
-                    string projName = FirstNonEmpty(
-                        meta != null ? meta.ProjectName : "",
-                        brain.WorkspaceName,
-                        "Proyecto local");
-
-                    string action = ResolveActionText(status, brain, null, meta, brain.CompletedSteps, brain.TotalSteps);
-                    string brainModelDisplay = !string.IsNullOrEmpty(brain.ModelRaw)
-                        ? ModelNames.Display(ModelNames.Normalize(brain.ModelRaw, null))
-                        : "";
-
-                    report.Projects.Add(new ProjectActivity
+                    var node = BuildRawNodeFromBrainOnly(kv.Key, brain, summaries, sessionStats, now, latestBrain);
+                    if (node != null)
                     {
-                        SessionId = kv.Key,
-                        ProjectName = Truncate(projName, 44),
-                        TaskTitle = Truncate(FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "", ShortId(kv.Key)), 72),
-                        CurrentAction = Truncate(action, 88),
-                        Client = "App",
-                        ModelDisplay = brainModelDisplay,
-                        Status = status,
-                        CompletedSteps = brain.CompletedSteps,
-                        TotalSteps = brain.TotalSteps,
-                        LastActivityUtc = effectiveWrite,
-                    });
+                        seenSessions.Add(kv.Key);
+                        rawNodes.Add(node);
+                    }
                 }
 
-                // Sort: Running first, then Waiting, then Completed/Recent by most recent timestamp
-                report.Projects.Sort((a, b) =>
+                // Pull in any referenced parent sessions present in brainIndex (even if older than 10 min)
+                // so active subagents inherit parent workspaceUris/ProjectName and invoke_subagent Role labels.
+                var rawById = new Dictionary<string, RawSessionNode>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < rawNodes.Count; i++)
+                    rawById[rawNodes[i].SessionId] = rawNodes[i];
+
+                for (int i = 0; i < rawNodes.Count && rawNodes.Count < 64; i++)
                 {
-                    int ra = a.IsRunning ? 2 : (a.Status == ProjectActivityStatus.Waiting ? 1 : 0);
-                    int rb = b.IsRunning ? 2 : (b.Status == ProjectActivityStatus.Waiting ? 1 : 0);
-                    int sc = rb.CompareTo(ra);
-                    if (sc != 0) return sc;
-                    return b.LastActivityUtc.CompareTo(a.LastActivityUtc);
-                });
+                    string pid = rawNodes[i].ParentSessionId;
+                    if (string.IsNullOrEmpty(pid) || rawById.ContainsKey(pid))
+                        continue;
+                    string parentBrainDir;
+                    if (!brainIndex.TryGetValue(pid, out parentBrainDir))
+                        continue;
+
+                    var pBrain = ParseBrainDir(pid, parentBrainDir);
+                    DateTime latestP = pBrain.TranscriptMtimeUtc > pBrain.TaskMtimeUtc ? pBrain.TranscriptMtimeUtc : pBrain.TaskMtimeUtc;
+                    if (latestP == DateTime.MinValue)
+                        latestP = now.AddMinutes(-(RecentWindowMinutes + 1));
+
+                    var pNode = BuildRawNodeFromBrainOnly(pid, pBrain, summaries, sessionStats, now, latestP);
+                    if (pNode != null)
+                    {
+                        rawById[pNode.SessionId] = pNode;
+                        rawNodes.Add(pNode);
+                    }
+                }
+
+                report.Projects = GroupRawNodesByRoot(rawNodes, rawById);
 
                 int running = 0;
                 for (int i = 0; i < report.Projects.Count; i++)
@@ -310,7 +332,70 @@ namespace AgUsage.Core
             public DateTime LatestWriteUtc;
         }
 
-        private ProjectActivity BuildProjectActivity(
+        private RawSessionNode BuildRawNodeFromBrainOnly(
+            string sessionId,
+            BrainCache brain,
+            Dictionary<string, SummaryMeta> summaries,
+            Dictionary<string, TokenScanner.SessionQuickStats> sessionStats,
+            DateTime now,
+            DateTime latestBrain)
+        {
+            SummaryMeta meta;
+            summaries.TryGetValue(sessionId, out meta);
+            DateTime effectiveWrite = UpdateChangeTrack(sessionId, 0, 0, 0, 0, brain.TaskSize, brain.TaskSig, brain.TranscriptSize, brain.TranscriptSig, latestBrain, now);
+            double ageSec = Math.Max(0, (now - effectiveWrite).TotalSeconds);
+
+            var status = ClassifyStatus(
+                quick: null,
+                brain: brain,
+                completed: brain.CompletedSteps,
+                total: brain.TotalSteps,
+                hasInProgress: brain.HasInProgressStep,
+                ageSec: ageSec);
+
+            SetSessionWasRunning(sessionId, status == ProjectActivityStatus.Running);
+
+            string realProj = FirstNonEmpty(
+                meta != null ? meta.ProjectName : "",
+                brain.WorkspaceName);
+            string projName = !string.IsNullOrEmpty(realProj) ? realProj : "Proyecto local";
+
+            string action = ResolveActionText(status, brain, null, meta, brain.CompletedSteps, brain.TotalSteps);
+
+            long sessTokens = 0;
+            string dbLatestModel = "";
+            TokenScanner.SessionQuickStats st;
+            if (sessionStats != null && sessionStats.TryGetValue(sessionId, out st))
+            {
+                sessTokens = st.TotalTokens;
+                dbLatestModel = st.LatestModel ?? "";
+            }
+
+            string baseModel, tier, fullModel;
+            ResolveModelAndTier(brain, dbLatestModel, out baseModel, out tier, out fullModel);
+
+            return new RawSessionNode
+            {
+                SessionId = sessionId,
+                ParentSessionId = brain.ParentSessionId ?? "",
+                ProjectName = Truncate(projName, 44),
+                HasRealProjectName = !string.IsNullOrEmpty(realProj),
+                TaskTitle = Truncate(FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "", ShortId(sessionId)), 72),
+                CurrentAction = Truncate(action, 88),
+                Client = "App",
+                BaseModelDisplay = baseModel,
+                TierDisplay = tier,
+                FullModelDisplay = fullModel,
+                Status = status,
+                CompletedSteps = brain.CompletedSteps,
+                TotalSteps = brain.TotalSteps,
+                SessionTokens = sessTokens,
+                LastActivityUtc = effectiveWrite,
+                SubagentLinks = brain.SubagentLinks,
+            };
+        }
+
+        private RawSessionNode BuildRawNodeFromDb(
             CandidateDb c,
             bool forceFreshDbProbe,
             Dictionary<string, SummaryMeta> summaries,
@@ -374,11 +459,13 @@ namespace AgUsage.Core
             ProjectActivityStatus status = ClassifyStatus(quick, brain, completed, total, hasInProgress, ageSec);
             SetSessionWasRunning(sid, status == ProjectActivityStatus.Running);
 
-            string projectName = FirstNonEmpty(
+            string realProj = FirstNonEmpty(
                 meta != null ? meta.ProjectName : "",
                 quick.ProjectName,
-                brain != null ? brain.WorkspaceName : "",
-                "Antigravity " + (string.IsNullOrEmpty(c.Db.Client) ? "Local" : c.Db.Client));
+                brain != null ? brain.WorkspaceName : "");
+            string projectName = !string.IsNullOrEmpty(realProj)
+                ? realProj
+                : ("Antigravity " + (string.IsNullOrEmpty(c.Db.Client) ? "Local" : c.Db.Client));
 
             string taskTitle = FirstNonEmpty(
                 meta != null ? meta.Title : "",
@@ -389,36 +476,338 @@ namespace AgUsage.Core
             string currentAction = ResolveActionText(status, brain, quick, meta, completed, total);
 
             long sessTokens = 0;
-            string modelDisplay = "";
+            string dbLatestModel = "";
             TokenScanner.SessionQuickStats st;
             if (sessionStats != null && sessionStats.TryGetValue(sid, out st))
             {
                 sessTokens = st.TotalTokens;
-                if (!string.IsNullOrEmpty(st.LatestModel))
-                    modelDisplay = ModelNames.Display(st.LatestModel);
+                dbLatestModel = st.LatestModel ?? "";
             }
-            if (string.IsNullOrEmpty(modelDisplay) && brain != null && !string.IsNullOrEmpty(brain.ModelRaw))
-            {
-                modelDisplay = ModelNames.Display(ModelNames.Normalize(brain.ModelRaw, null));
-            }
+
+            string baseModel, tier, fullModel;
+            ResolveModelAndTier(brain, dbLatestModel, out baseModel, out tier, out fullModel);
 
             int stepCount = Math.Max(quick.StepCount, meta != null ? meta.TurnCount : 0);
 
-            return new ProjectActivity
+            return new RawSessionNode
             {
                 SessionId = sid,
+                ParentSessionId = brain != null ? (brain.ParentSessionId ?? "") : "",
                 ProjectName = Truncate(projectName, 44),
+                HasRealProjectName = !string.IsNullOrEmpty(realProj),
                 TaskTitle = Truncate(taskTitle, 72),
                 CurrentAction = Truncate(currentAction, 88),
                 Client = c.Db.Client ?? "",
-                ModelDisplay = modelDisplay,
+                BaseModelDisplay = baseModel,
+                TierDisplay = tier,
+                FullModelDisplay = fullModel,
                 Status = status,
                 CompletedSteps = completed,
                 TotalSteps = total,
                 StepCount = stepCount,
                 SessionTokens = sessTokens,
                 LastActivityUtc = effectiveWrite,
+                SubagentLinks = brain != null ? brain.SubagentLinks : null,
             };
+        }
+
+        private static void ResolveModelAndTier(
+            BrainCache brain,
+            string dbLatestModel,
+            out string baseModel,
+            out string tier,
+            out string fullModel)
+        {
+            baseModel = "";
+            tier = "";
+            fullModel = "";
+
+            string brainModelRaw = brain != null ? (brain.ModelRaw ?? "") : "";
+            string settingsRaw = brain != null ? (brain.SettingsModelRaw ?? "") : "";
+            bool settingsNewer = brain != null && brain.SettingsModelIsNewer;
+
+            if (settingsNewer && !string.IsNullOrWhiteSpace(settingsRaw))
+            {
+                ModelNames.SplitBaseAndTier(settingsRaw, out baseModel, out tier);
+            }
+            else if (!string.IsNullOrWhiteSpace(brainModelRaw))
+            {
+                ModelNames.SplitBaseAndTier(brainModelRaw, out baseModel, out tier);
+                // If PLANNER_RESPONSE model had no tier suffix, inherit tier from <USER_SETTINGS_CHANGE>
+                // strictly when it names the exact same base model (never invent a tier).
+                if (string.IsNullOrEmpty(tier) && !string.IsNullOrWhiteSpace(settingsRaw))
+                {
+                    string sBase, sTier;
+                    ModelNames.SplitBaseAndTier(settingsRaw, out sBase, out sTier);
+                    if (!string.IsNullOrEmpty(sTier) &&
+                        string.Equals(sBase, baseModel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        tier = sTier;
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(settingsRaw))
+            {
+                ModelNames.SplitBaseAndTier(settingsRaw, out baseModel, out tier);
+            }
+            else if (!string.IsNullOrWhiteSpace(dbLatestModel))
+            {
+                ModelNames.SplitBaseAndTier(dbLatestModel, out baseModel, out tier);
+            }
+
+            if (!string.IsNullOrEmpty(baseModel))
+            {
+                fullModel = !string.IsNullOrEmpty(tier)
+                    ? baseModel + " (" + tier + ")"
+                    : baseModel;
+            }
+        }
+
+        private static int StatusRank(ProjectActivityStatus st)
+        {
+            switch (st)
+            {
+                case ProjectActivityStatus.Running: return 4;
+                case ProjectActivityStatus.Waiting: return 3;
+                case ProjectActivityStatus.Completed: return 2;
+                case ProjectActivityStatus.Recent: return 1;
+                default: return 0;
+            }
+        }
+
+        private static List<ProjectActivity> GroupRawNodesByRoot(
+            List<RawSessionNode> nodes,
+            Dictionary<string, RawSessionNode> byId)
+        {
+            var result = new List<ProjectActivity>();
+            if (nodes == null || nodes.Count == 0)
+                return result;
+
+            // 1. Bidirectional correlation: parent invoke_subagent -> conversationId fills missing
+            //    ParentSessionId and enriches child SubagentRole label.
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var parent = nodes[i];
+                if (parent.SubagentLinks == null || parent.SubagentLinks.Count == 0)
+                    continue;
+                foreach (var kv in parent.SubagentLinks)
+                {
+                    RawSessionNode child;
+                    if (!byId.TryGetValue(kv.Key, out child))
+                        continue;
+                    if (string.Equals(child.SessionId, parent.SessionId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (string.IsNullOrEmpty(child.ParentSessionId))
+                        child.ParentSessionId = parent.SessionId;
+                    if (string.IsNullOrEmpty(child.SubagentRole) && !string.IsNullOrWhiteSpace(kv.Value))
+                        child.SubagentRole = Truncate(kv.Value.Trim(), 32);
+                }
+            }
+
+            // 2. Group nodes by resolved root conversation UUID (with cycle guard).
+            var groups = new Dictionary<string, List<RawSessionNode>>(StringComparer.OrdinalIgnoreCase);
+            var groupOrder = new List<string>();
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var n = nodes[i];
+                string rootId = ResolveRootSessionId(n, byId);
+                List<RawSessionNode> list;
+                if (!groups.TryGetValue(rootId, out list))
+                {
+                    list = new List<RawSessionNode>();
+                    groups[rootId] = list;
+                    groupOrder.Add(rootId);
+                }
+                list.Add(n);
+            }
+
+            // 3. Build one ProjectActivity per root group, propagating workspaceUris/ProjectName
+            //    from root/parent down to children that don't carry one.
+            for (int g = 0; g < groupOrder.Count; g++)
+            {
+                string rootId = groupOrder[g];
+                var members = groups[rootId];
+                if (members.Count == 0)
+                    continue;
+
+                RawSessionNode rootNode = null;
+                for (int i = 0; i < members.Count; i++)
+                {
+                    if (string.Equals(members[i].SessionId, rootId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rootNode = members[i];
+                        break;
+                    }
+                }
+                if (rootNode == null)
+                    rootNode = members[0];
+
+                // Propagate workspace/project name parent -> child (and fallback child -> root if root lacked one)
+                string groupRealProject = rootNode.HasRealProjectName ? rootNode.ProjectName : "";
+                if (string.IsNullOrEmpty(groupRealProject))
+                {
+                    for (int i = 0; i < members.Count; i++)
+                    {
+                        if (members[i].HasRealProjectName && !string.IsNullOrEmpty(members[i].ProjectName))
+                        {
+                            groupRealProject = members[i].ProjectName;
+                            break;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < members.Count; i++)
+                {
+                    if (!members[i].HasRealProjectName)
+                    {
+                        string inherited = InheritProjectNameFromAncestors(members[i], byId);
+                        string chosen = FirstNonEmpty(inherited, groupRealProject);
+                        if (!string.IsNullOrEmpty(chosen))
+                        {
+                            members[i].ProjectName = chosen;
+                            members[i].HasRealProjectName = true;
+                        }
+                    }
+                }
+
+                var agents = new List<AgentActivity>(members.Count);
+                ProjectActivityStatus bestStatus = ProjectActivityStatus.Idle;
+                RawSessionNode mostActive = rootNode;
+                DateTime maxLastAct = rootNode.LastActivityUtc;
+                long totalTokens = 0;
+                int totalStepCount = 0;
+                RawSessionNode progressSource = rootNode.TotalSteps > 0 ? rootNode : null;
+
+                for (int i = 0; i < members.Count; i++)
+                {
+                    var m = members[i];
+                    bool isSub = !string.Equals(m.SessionId, rootId, StringComparison.OrdinalIgnoreCase)
+                                 || !string.IsNullOrEmpty(m.ParentSessionId);
+
+                    agents.Add(new AgentActivity
+                    {
+                        SessionId = m.SessionId,
+                        ParentSessionId = m.ParentSessionId ?? "",
+                        IsSubagent = isSub,
+                        Label = FirstNonEmpty(m.SubagentRole, ShortId(m.SessionId)),
+                        Status = m.Status,
+                        ModelDisplay = m.BaseModelDisplay ?? "",
+                        TierDisplay = m.TierDisplay ?? "",
+                        LastActivityUtc = m.LastActivityUtc,
+                    });
+
+                    if (StatusRank(m.Status) > StatusRank(bestStatus))
+                        bestStatus = m.Status;
+
+                    if (StatusRank(m.Status) > StatusRank(mostActive.Status) ||
+                        (StatusRank(m.Status) == StatusRank(mostActive.Status) && m.LastActivityUtc > mostActive.LastActivityUtc))
+                    {
+                        mostActive = m;
+                    }
+
+                    if (m.LastActivityUtc > maxLastAct)
+                        maxLastAct = m.LastActivityUtc;
+
+                    totalTokens += m.SessionTokens;
+                    totalStepCount += m.StepCount;
+
+                    if (progressSource == null && m.TotalSteps > 0)
+                        progressSource = m;
+                }
+
+                // Sort agents: most active status first, then newest activity, then parent before subagent.
+                agents.Sort((a, b) =>
+                {
+                    int rs = StatusRank(b.Status).CompareTo(StatusRank(a.Status));
+                    if (rs != 0) return rs;
+                    int rt = b.LastActivityUtc.CompareTo(a.LastActivityUtc);
+                    if (rt != 0) return rt;
+                    return (a.IsSubagent ? 1 : 0).CompareTo(b.IsSubagent ? 1 : 0);
+                });
+
+                string primaryFullModel = !string.IsNullOrEmpty(rootNode.FullModelDisplay)
+                    ? rootNode.FullModelDisplay
+                    : (mostActive.FullModelDisplay ?? "");
+                string primaryTier = !string.IsNullOrEmpty(rootNode.FullModelDisplay)
+                    ? (rootNode.TierDisplay ?? "")
+                    : (mostActive.TierDisplay ?? "");
+
+                string action = bestStatus == ProjectActivityStatus.Running
+                    ? FirstNonEmpty(mostActive.CurrentAction, rootNode.CurrentAction)
+                    : FirstNonEmpty(rootNode.CurrentAction, mostActive.CurrentAction);
+
+                result.Add(new ProjectActivity
+                {
+                    SessionId = rootNode.SessionId,
+                    ParentSessionId = rootNode.ParentSessionId ?? "",
+                    ProjectName = !string.IsNullOrEmpty(groupRealProject) ? groupRealProject : rootNode.ProjectName,
+                    TaskTitle = rootNode.TaskTitle,
+                    CurrentAction = action,
+                    Client = rootNode.Client,
+                    ModelDisplay = primaryFullModel,
+                    TierDisplay = primaryTier,
+                    Status = bestStatus,
+                    CompletedSteps = progressSource != null ? progressSource.CompletedSteps : 0,
+                    TotalSteps = progressSource != null ? progressSource.TotalSteps : 0,
+                    StepCount = totalStepCount,
+                    SessionTokens = totalTokens,
+                    LastActivityUtc = maxLastAct,
+                    Agents = agents,
+                });
+            }
+
+            // Sort projects: Running first, then Waiting, then Completed/Recent by most recent timestamp.
+            result.Sort((a, b) =>
+            {
+                int ra = a.IsRunning ? 2 : (a.Status == ProjectActivityStatus.Waiting ? 1 : 0);
+                int rb = b.IsRunning ? 2 : (b.Status == ProjectActivityStatus.Waiting ? 1 : 0);
+                int sc = rb.CompareTo(ra);
+                if (sc != 0) return sc;
+                return b.LastActivityUtc.CompareTo(a.LastActivityUtc);
+            });
+
+            return result;
+        }
+
+        private static string ResolveRootSessionId(RawSessionNode node, Dictionary<string, RawSessionNode> byId)
+        {
+            string current = node.SessionId;
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            visited.Add(current);
+
+            for (int depth = 0; depth < 8; depth++)
+            {
+                RawSessionNode curNode;
+                if (!byId.TryGetValue(current, out curNode) || string.IsNullOrEmpty(curNode.ParentSessionId))
+                    return current;
+                string pid = curNode.ParentSessionId;
+                if (!visited.Add(pid))
+                    return current;
+                if (!byId.ContainsKey(pid))
+                    return current;
+                current = pid;
+            }
+            return current;
+        }
+
+        private static string InheritProjectNameFromAncestors(RawSessionNode node, Dictionary<string, RawSessionNode> byId)
+        {
+            string pid = node.ParentSessionId;
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            visited.Add(node.SessionId);
+
+            for (int depth = 0; depth < 8 && !string.IsNullOrEmpty(pid); depth++)
+            {
+                if (!visited.Add(pid))
+                    break;
+                RawSessionNode anc;
+                if (!byId.TryGetValue(pid, out anc))
+                    break;
+                if (anc.HasRealProjectName && !string.IsNullOrEmpty(anc.ProjectName))
+                    return anc.ProjectName;
+                pid = anc.ParentSessionId;
+            }
+            return "";
         }
 
         private static ProjectActivityStatus ClassifyStatus(
@@ -694,14 +1083,18 @@ namespace AgUsage.Core
             ulong taskSig = taskSize > 0 ? ComputeFileEdgeSignature(taskPath, 256) : 0UL;
             ulong trSig = trSize > 0 ? ComputeFileEdgeSignature(transcriptPath, BrainSignatureSampleBytes) : 0UL;
 
+            BrainCache previousCached = null;
             lock (_cacheLock)
             {
                 BrainCache cached;
-                if (_brainCache.TryGetValue(sessionId, out cached) &&
-                    cached.TaskSize == taskSize && cached.TaskMtimeUtc == taskMtime && cached.TaskSig == taskSig &&
-                    cached.TranscriptSize == trSize && cached.TranscriptMtimeUtc == trMtime && cached.TranscriptSig == trSig)
+                if (_brainCache.TryGetValue(sessionId, out cached))
                 {
-                    return cached;
+                    if (cached.TaskSize == taskSize && cached.TaskMtimeUtc == taskMtime && cached.TaskSig == taskSig &&
+                        cached.TranscriptSize == trSize && cached.TranscriptMtimeUtc == trMtime && cached.TranscriptSig == trSig)
+                    {
+                        return cached;
+                    }
+                    previousCached = cached;
                 }
             }
 
@@ -743,7 +1136,12 @@ namespace AgUsage.Core
                             parsed.ParentSessionId = header.ParentSessionId;
                         if (string.IsNullOrEmpty(parsed.ModelRaw) && !string.IsNullOrEmpty(header.InitialModelRaw))
                             parsed.ModelRaw = header.InitialModelRaw;
+                        if (string.IsNullOrEmpty(parsed.SettingsModelRaw) && !string.IsNullOrEmpty(header.InitialSettingsModelRaw))
+                            parsed.SettingsModelRaw = header.InitialSettingsModelRaw;
                     }
+
+                    // Extract real invoke_subagent -> conversationId (+ Role) links (cached on file change).
+                    parsed.SubagentLinks = ExtractSubagentLinks(transcriptPath, trSize, tail, previousCached);
                 }
                 catch { }
             }
@@ -753,6 +1151,147 @@ namespace AgUsage.Core
                 _brainCache[sessionId] = parsed;
             }
             return parsed;
+        }
+
+        private static Dictionary<string, string> ExtractSubagentLinks(
+            string transcriptPath,
+            long trSize,
+            string tailText,
+            BrainCache previousCached)
+        {
+            var links = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (trSize <= 0)
+                return links;
+
+            try
+            {
+                if (trSize <= TranscriptTailBytes)
+                {
+                    ParseSubagentLinksFromText(tailText, links);
+                    return links;
+                }
+
+                if (trSize <= MaxFullTranscriptSubagentScanBytes)
+                {
+                    var pendingRoles = new Queue<string>();
+                    using (var fs = new FileStream(transcriptPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                    {
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            ProcessSubagentLine(line, pendingRoles, links);
+                        }
+                    }
+                    return links;
+                }
+
+                // Very large transcripts (> 2 MB): keep any previously discovered links, then scan header + tail.
+                if (previousCached != null && previousCached.SubagentLinks != null)
+                {
+                    foreach (var kv in previousCached.SubagentLinks)
+                        links[kv.Key] = kv.Value;
+                }
+                string headText = ReadFileShared(transcriptPath, TranscriptHeaderBytes);
+                ParseSubagentLinksFromText(headText, links);
+                ParseSubagentLinksFromText(tailText, links);
+            }
+            catch { }
+
+            return links;
+        }
+
+        public static void ParseSubagentLinksFromText(string text, Dictionary<string, string> links)
+        {
+            if (string.IsNullOrEmpty(text) || links == null)
+                return;
+            var pendingRoles = new Queue<string>();
+            string[] lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                ProcessSubagentLine(lines[i], pendingRoles, links);
+            }
+        }
+
+        private static void ProcessSubagentLine(string rawLine, Queue<string> pendingRoles, Dictionary<string, string> links)
+        {
+            if (string.IsNullOrEmpty(rawLine))
+                return;
+
+            bool maybeInvoke = rawLine.IndexOf("invoke_subagent", StringComparison.Ordinal) >= 0;
+            bool maybeCreated = rawLine.IndexOf("Created the following subagent", StringComparison.Ordinal) >= 0
+                                || (pendingRoles.Count > 0 && rawLine.IndexOf("\"conversationId\"", StringComparison.Ordinal) >= 0);
+            if (!maybeInvoke && !maybeCreated)
+                return;
+
+            string line = rawLine.Trim();
+            if (line.Length < 2 || line[0] != '{')
+                return;
+
+            try
+            {
+                var obj = Json.Parse(line) as Dictionary<string, object>;
+                if (obj == null)
+                    return;
+
+                string type = (GetTopString(obj, "type") ?? "").ToUpperInvariant();
+                if (maybeInvoke && (type == "PLANNER_RESPONSE" || string.IsNullOrEmpty(type)))
+                {
+                    CollectInvokeSubagentRoles(obj, pendingRoles);
+                }
+
+                if (maybeCreated && type != "PLANNER_RESPONSE")
+                {
+                    string content = GetTopString(obj, "content") ?? "";
+                    if (content.IndexOf("Created the following subagent", StringComparison.Ordinal) >= 0 ||
+                        (pendingRoles.Count > 0 && content.IndexOf("conversationId", StringComparison.Ordinal) >= 0))
+                    {
+                        var m = CreatedSubagentIdRegex.Match(content);
+                        if (m.Success)
+                        {
+                            string convId = m.Groups[1].Value;
+                            string role = pendingRoles.Count > 0 ? pendingRoles.Dequeue() : "";
+                            if (!string.IsNullOrWhiteSpace(convId))
+                            {
+                                string existing;
+                                if (!links.TryGetValue(convId, out existing) || string.IsNullOrEmpty(existing))
+                                    links[convId] = (role ?? "").Trim();
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void CollectInvokeSubagentRoles(Dictionary<string, object> obj, Queue<string> pendingRoles)
+        {
+            string[] keys = { "tool_calls", "toolCalls" };
+            for (int k = 0; k < keys.Length; k++)
+            {
+                object val;
+                if (!obj.TryGetValue(keys[k], out val) || !(val is List<object>))
+                    continue;
+                var list = (List<object>)val;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var call = list[i] as Dictionary<string, object>;
+                    if (call == null) continue;
+                    string name = UnquoteJsonArgString(GetTopString(call, "name") ?? GetTopString(call, "tool_name") ?? "");
+                    if (!string.Equals(name, "invoke_subagent", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string role = "";
+                    object argsObj;
+                    if (call.TryGetValue("args", out argsObj) && argsObj is Dictionary<string, object>)
+                    {
+                        var args = (Dictionary<string, object>)argsObj;
+                        string rawRole = GetTopString(args, "Role") ?? GetTopString(args, "role") ?? "";
+                        role = UnquoteJsonArgString(rawRole) ?? "";
+                    }
+                    pendingRoles.Enqueue(role.Trim());
+                }
+            }
         }
 
         private TranscriptHeaderCache GetOrReadTranscriptHeader(string sessionId, string transcriptPath, long fileSize)
@@ -822,6 +1361,8 @@ namespace AgUsage.Core
                             target.ParentSessionId = ExtractSenderFromJson(obj) ?? "";
                         if (string.IsNullOrEmpty(target.InitialModelRaw))
                             target.InitialModelRaw = ExtractModelFromJson(obj) ?? "";
+                        if (string.IsNullOrEmpty(target.InitialSettingsModelRaw))
+                            target.InitialSettingsModelRaw = ExtractUserSettingsModelFromJson(obj) ?? "";
                     }
                 }
                 catch
@@ -841,7 +1382,8 @@ namespace AgUsage.Core
 
                 if (!string.IsNullOrEmpty(target.WorkspaceName) &&
                     !string.IsNullOrEmpty(target.ParentSessionId) &&
-                    !string.IsNullOrEmpty(target.InitialModelRaw))
+                    !string.IsNullOrEmpty(target.InitialModelRaw) &&
+                    !string.IsNullOrEmpty(target.InitialSettingsModelRaw))
                 {
                     break;
                 }
@@ -971,6 +1513,12 @@ namespace AgUsage.Core
             string latestStepTitle = "";
             string latestToolAction = "";
             string newestToolCallAction = "";
+            string latestPlannerModel = "";
+            int latestPlannerModelIdx = -1;
+            string latestFallbackModel = "";
+            int latestFallbackModelIdx = -1;
+            string latestSettingsModel = "";
+            int latestSettingsModelIdx = -1;
             int stepsDone = 0;
             int stepsTotal = 0;
             bool stepsInProgress = false;
@@ -996,8 +1544,27 @@ namespace AgUsage.Core
                             if (!string.IsNullOrEmpty(newestToolName))
                                 newestToolCallAction = FriendlyToolAction(newestToolName);
                             TryExtractWorkspaceFromJson(lastObj, target);
-                            if (string.IsNullOrEmpty(target.ModelRaw))
-                                target.ModelRaw = ExtractModelFromJson(lastObj) ?? "";
+                            string m = ExtractModelFromJson(lastObj);
+                            if (!string.IsNullOrEmpty(m))
+                            {
+                                string lt = (GetTopString(lastObj, "type") ?? "").ToUpperInvariant();
+                                if (lt == "PLANNER_RESPONSE" && latestPlannerModelIdx < 0)
+                                {
+                                    latestPlannerModel = m;
+                                    latestPlannerModelIdx = i;
+                                }
+                                else if (latestFallbackModelIdx < 0)
+                                {
+                                    latestFallbackModel = m;
+                                    latestFallbackModelIdx = i;
+                                }
+                            }
+                            string sm = ExtractUserSettingsModelFromJson(lastObj);
+                            if (!string.IsNullOrEmpty(sm) && latestSettingsModelIdx < 0)
+                            {
+                                latestSettingsModel = sm;
+                                latestSettingsModelIdx = i;
+                            }
                             if (string.IsNullOrEmpty(target.ParentSessionId))
                                 target.ParentSessionId = ExtractSenderFromJson(lastObj) ?? "";
                         }
@@ -1014,12 +1581,14 @@ namespace AgUsage.Core
                                     (line.IndexOf("\"cwd\"", StringComparison.OrdinalIgnoreCase) >= 0
                                      || line.IndexOf("\"workspace", StringComparison.OrdinalIgnoreCase) >= 0
                                      || line.IndexOf("file:///", StringComparison.OrdinalIgnoreCase) >= 0);
-                bool hasModel = string.IsNullOrEmpty(target.ModelRaw) &&
+                bool hasModel = latestPlannerModelIdx < 0 &&
                                 line.IndexOf("\"model\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasSettingsModel = latestSettingsModelIdx < 0 &&
+                                        line.IndexOf("USER_SETTINGS_CHANGE", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool hasSender = string.IsNullOrEmpty(target.ParentSessionId) &&
                                  line.IndexOf("sender=", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                if (!hasSteps && !hasFocus && !hasToolAction && !hasWorkspace && !hasModel && !hasSender)
+                if (!hasSteps && !hasFocus && !hasToolAction && !hasWorkspace && !hasModel && !hasSettingsModel && !hasSender)
                     continue;
 
                 try
@@ -1030,7 +1599,32 @@ namespace AgUsage.Core
                     if (hasWorkspace)
                         TryExtractWorkspaceFromJson(obj, target);
                     if (hasModel)
-                        target.ModelRaw = ExtractModelFromJson(obj) ?? "";
+                    {
+                        string m = ExtractModelFromJson(obj);
+                        if (!string.IsNullOrEmpty(m))
+                        {
+                            string t = (GetTopString(obj, "type") ?? "").ToUpperInvariant();
+                            if (t == "PLANNER_RESPONSE" && latestPlannerModelIdx < 0)
+                            {
+                                latestPlannerModel = m;
+                                latestPlannerModelIdx = i;
+                            }
+                            else if (latestFallbackModelIdx < 0)
+                            {
+                                latestFallbackModel = m;
+                                latestFallbackModelIdx = i;
+                            }
+                        }
+                    }
+                    if (hasSettingsModel)
+                    {
+                        string sm = ExtractUserSettingsModelFromJson(obj);
+                        if (!string.IsNullOrEmpty(sm) && latestSettingsModelIdx < 0)
+                        {
+                            latestSettingsModel = sm;
+                            latestSettingsModelIdx = i;
+                        }
+                    }
                     if (hasSender)
                         target.ParentSessionId = ExtractSenderFromJson(obj) ?? "";
 
@@ -1056,11 +1650,30 @@ namespace AgUsage.Core
                 if (stepsTotal > 0 &&
                     !string.IsNullOrEmpty(latestFocus) &&
                     !string.IsNullOrEmpty(target.WorkspaceName) &&
-                    !string.IsNullOrEmpty(target.ModelRaw))
+                    latestPlannerModelIdx >= 0 &&
+                    latestSettingsModelIdx >= 0)
                 {
                     break;
                 }
             }
+
+            if (latestPlannerModelIdx >= 0)
+            {
+                target.ModelRaw = latestPlannerModel;
+                target.SettingsModelIsNewer = latestSettingsModelIdx > latestPlannerModelIdx;
+            }
+            else if (latestFallbackModelIdx >= 0)
+            {
+                target.ModelRaw = latestFallbackModel;
+                target.SettingsModelIsNewer = latestSettingsModelIdx > latestFallbackModelIdx;
+            }
+            else if (latestSettingsModelIdx >= 0)
+            {
+                target.SettingsModelIsNewer = true;
+            }
+
+            if (latestSettingsModelIdx >= 0)
+                target.SettingsModelRaw = latestSettingsModel;
 
             if (stepsTotal > 0)
             {
@@ -1313,6 +1926,19 @@ namespace AgUsage.Core
             if (obj == null) return null;
             string model = GetTopString(obj, "model");
             return string.IsNullOrWhiteSpace(model) ? null : model.Trim();
+        }
+
+        private static string ExtractUserSettingsModelFromJson(Dictionary<string, object> obj)
+        {
+            if (obj == null) return null;
+            string content = GetTopString(obj, "content");
+            if (string.IsNullOrEmpty(content) || content.IndexOf("USER_SETTINGS_CHANGE", StringComparison.OrdinalIgnoreCase) < 0)
+                return null;
+            var m = UserSettingsModelRegex.Match(content);
+            if (!m.Success)
+                return null;
+            string raw = m.Groups[1].Value.Trim().TrimEnd('.');
+            return string.IsNullOrWhiteSpace(raw) ? null : raw;
         }
 
         private static string ExtractSenderFromJson(Dictionary<string, object> obj)

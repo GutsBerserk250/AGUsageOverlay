@@ -164,10 +164,30 @@ namespace AgUsage.Core
         Running = 4,
     }
 
+    /// <summary>Live status, model, and optional reasoning tier for a single parent or subagent session.</summary>
+    public sealed class AgentActivity
+    {
+        public string SessionId { get; set; } = "";
+        public string ParentSessionId { get; set; } = "";
+        public bool IsSubagent { get; set; }
+        /// <summary>Short agent label (Role from invoke_subagent when known, otherwise short session UUID).</summary>
+        public string Label { get; set; } = "";
+        public ProjectActivityStatus Status { get; set; } = ProjectActivityStatus.Idle;
+        /// <summary>Base model display name without tier suffix (e.g. "Gemini Helium").</summary>
+        public string ModelDisplay { get; set; } = "";
+        /// <summary>Real reasoning/effort tier (e.g. "Low", "Medium", "High", "XHigh"), or empty when absent.</summary>
+        public string TierDisplay { get; set; } = "";
+        public DateTime LastActivityUtc { get; set; }
+
+        public bool IsRunning => Status == ProjectActivityStatus.Running;
+    }
+
     /// <summary>Live status and task progress of a local Antigravity project/conversation.</summary>
     public sealed class ProjectActivity
     {
         public string SessionId { get; set; } = "";
+        /// <summary>Optional parent conversation UUID when this session was spawned as a subagent.</summary>
+        public string ParentSessionId { get; set; } = "";
         /// <summary>Workspace / project folder name, e.g. "AGUsageOverlay".</summary>
         public string ProjectName { get; set; } = "";
         /// <summary>Conversation or active task title.</summary>
@@ -176,6 +196,8 @@ namespace AgUsage.Core
         public string CurrentAction { get; set; } = "";
         public string Client { get; set; } = "";
         public string ModelDisplay { get; set; } = "";
+        /// <summary>Real reasoning/effort tier of the primary agent, or empty when absent.</summary>
+        public string TierDisplay { get; set; } = "";
         public ProjectActivityStatus Status { get; set; } = ProjectActivityStatus.Idle;
         /// <summary>Completed checklist/plan steps when known (from task.md or update_steps).</summary>
         public int CompletedSteps { get; set; }
@@ -186,6 +208,8 @@ namespace AgUsage.Core
         /// <summary>Total tokens used in this session.</summary>
         public long SessionTokens { get; set; }
         public DateTime LastActivityUtc { get; set; }
+        /// <summary>Parent and correlated subagents belonging to this root project/conversation.</summary>
+        public List<AgentActivity> Agents { get; set; } = new List<AgentActivity>();
 
         public bool IsRunning => Status == ProjectActivityStatus.Running;
         public double? ProgressFraction => TotalSteps > 0

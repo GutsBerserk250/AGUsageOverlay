@@ -54,6 +54,8 @@ namespace AgUsage.Overlay
         public const int MinLogicalWidth = 260;
         public const int MaxLogicalWidth = 680;
         private const int MaxVisibleModels = 8;
+        private const int MaxVisibleProjects = 2;
+        private const int MaxVisibleAgentRows = 3;
 
         public static Color FamilyColor(ModelFamily family)
         {
@@ -819,27 +821,25 @@ namespace AgUsage.Overlay
         {
             int runningCount = activity != null ? activity.RunningCount : 0;
             var visibleProjects = new List<ProjectActivity>();
+            int eligibleCount = 0;
             if (activity != null && activity.Projects != null)
             {
-                int maxNonRunning = runningCount > 0 ? 1 : 1;
-                int nonRunningAdded = 0;
-                for (int i = 0; i < activity.Projects.Count && visibleProjects.Count < 3; i++)
+                for (int i = 0; i < activity.Projects.Count; i++)
                 {
                     var p = activity.Projects[i];
-                    if (p.IsRunning)
-                    {
+                    if (p == null) continue;
+                    bool eligible = p.IsRunning
+                                    || p.Status == ProjectActivityStatus.Waiting
+                                    || p.Status == ProjectActivityStatus.Completed
+                                    || p.Status == ProjectActivityStatus.Recent;
+                    if (!eligible) continue;
+
+                    eligibleCount++;
+                    if (visibleProjects.Count < MaxVisibleProjects)
                         visibleProjects.Add(p);
-                    }
-                    else if ((p.Status == ProjectActivityStatus.Waiting ||
-                              p.Status == ProjectActivityStatus.Completed ||
-                              p.Status == ProjectActivityStatus.Recent) &&
-                             nonRunningAdded < maxNonRunning)
-                    {
-                        visibleProjects.Add(p);
-                        nonRunningAdded++;
-                    }
                 }
             }
+            int hiddenProjects = Math.Max(0, eligibleCount - visibleProjects.Count);
 
             float startY = y;
 
@@ -907,7 +907,59 @@ namespace AgUsage.Overlay
                     y += (compact ? 5f : 6f) * s;
             }
 
+            if (hiddenProjects > 0)
+            {
+                y += 3.5f * s;
+                float moreH = 12.5f * s;
+                if (paint)
+                {
+                    string moreText = hiddenProjects == 1 ? "+1 proyecto más" : "+" + hiddenProjects + " proyectos más";
+                    var mr = new RectangleF(x + 4f * s, y, Math.Max(20f, w - 8f * s), moreH);
+                    using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                    {
+                        Alignment = StringAlignment.Center,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                    })
+                    using (var br = new SolidBrush(TextMuted))
+                    {
+                        g.DrawString(moreText, f.Tiny, br, mr, sf);
+                    }
+                }
+                y += moreH;
+            }
+
             return y - startY;
+        }
+
+        private static List<AgentActivity> ResolveDisplayAgents(ProjectActivity proj)
+        {
+            if (proj.Agents != null && proj.Agents.Count > 0)
+                return proj.Agents;
+
+            if (string.IsNullOrEmpty(proj.SessionId) && string.IsNullOrEmpty(proj.ModelDisplay))
+                return new List<AgentActivity>(0);
+
+            string baseModel, parsedTier;
+            ModelNames.SplitBaseAndTier(proj.ModelDisplay, out baseModel, out parsedTier);
+            string tier = !string.IsNullOrEmpty(proj.TierDisplay) ? proj.TierDisplay : parsedTier;
+            string sid = proj.SessionId ?? "";
+            string shortLabel = sid.Length > 8 ? sid.Substring(0, 8) : sid;
+
+            return new List<AgentActivity>(1)
+            {
+                new AgentActivity
+                {
+                    SessionId = sid,
+                    ParentSessionId = proj.ParentSessionId ?? "",
+                    IsSubagent = !string.IsNullOrEmpty(proj.ParentSessionId),
+                    Label = shortLabel,
+                    Status = proj.Status,
+                    ModelDisplay = baseModel,
+                    TierDisplay = tier,
+                    LastActivityUtc = proj.LastActivityUtc,
+                }
+            };
         }
 
         private static float MeasureAndDrawProjectCard(
@@ -929,19 +981,31 @@ namespace AgUsage.Overlay
             bool hasActionLine = !compact && !string.IsNullOrWhiteSpace(proj.CurrentAction);
             bool hasBar = proj.ProgressFraction.HasValue || running;
 
+            var agents = ResolveDisplayAgents(proj);
+            int totalAgents = agents.Count;
+            int shownAgentItems = totalAgents > MaxVisibleAgentRows ? MaxVisibleAgentRows - 1 : totalAgents;
+            int hiddenAgents = Math.Max(0, totalAgents - shownAgentItems);
+            int agentVisualRows = totalAgents > MaxVisibleAgentRows ? MaxVisibleAgentRows : totalAgents;
+
             float padX = 10f * s;
             float padY = (compact ? 6f : 8f) * s;
             float row1H = 16f * s;
             float row2H = (!compact && !string.IsNullOrWhiteSpace(proj.TaskTitle) &&
                            !string.Equals(proj.TaskTitle, proj.ProjectName, StringComparison.OrdinalIgnoreCase))
                           ? 14f * s : 0f;
-            float barH = hasBar ? (compact ? 9f : 11f) * s : 0f;
+            float barH = hasBar ? (compact ? 8.5f : 11f) * s : 0f;
             float actionH = hasActionLine ? 14f * s : 0f;
+            float agentRowH = (compact ? 13.5f : 14f) * s;
+            float agentRowGap = 2f * s;
+            float agentsBlockH = agentVisualRows > 0
+                ? agentVisualRows * agentRowH + Math.Max(0, agentVisualRows - 1) * agentRowGap
+                : 0f;
 
             float totalH = padY * 2f + row1H
                 + (row2H > 0 ? 2f * s + row2H : 0f)
                 + (barH > 0 ? 4f * s + barH : 0f)
-                + (actionH > 0 ? 3f * s + actionH : 0f);
+                + (actionH > 0 ? 3f * s + actionH : 0f)
+                + (agentsBlockH > 0 ? (compact ? 3f : 4f) * s + agentsBlockH : 0f);
 
             if (!paint) return totalH;
 
@@ -1108,13 +1172,11 @@ namespace AgUsage.Overlay
                 cy += barH;
             }
 
-            // Row 4: Current action + model tag
+            // Row 4: Current action (model/tier now live inside the compact agent rows below)
             if (actionH > 0)
             {
                 cy += 3f * s;
-                string modelTag = proj.ModelDisplay ?? "";
-                float modelW = string.IsNullOrEmpty(modelTag) ? 0f : g.MeasureString(modelTag, f.Tiny).Width + 8f * s;
-                var actRect = new RectangleF(ix, cy, Math.Max(30f, iw - modelW), actionH);
+                var actRect = new RectangleF(ix, cy, iw, actionH);
                 using (var sf = new StringFormat(StringFormatFlags.NoWrap)
                 {
                     Alignment = StringAlignment.Near,
@@ -1125,13 +1187,199 @@ namespace AgUsage.Overlay
                 {
                     g.DrawString(proj.CurrentAction, f.Tiny, br, actRect, sf);
                 }
-                if (!string.IsNullOrEmpty(modelTag))
+                cy += actionH;
+            }
+
+            // Compact agent rows (VISIBLE EVEN WHEN compact == true; hard cap: 3 rows max)
+            if (agentsBlockH > 0)
+            {
+                cy += (compact ? 3f : 4f) * s;
+                for (int i = 0; i < shownAgentItems; i++)
                 {
-                    DrawRightText(g, modelTag, ix + iw, cy + 0.5f * s, f.Tiny, TextMuted);
+                    DrawCompactAgentRow(g, ix, cy, iw, agentRowH, s, agents[i], f);
+                    cy += agentRowH;
+                    if (i < shownAgentItems - 1 || hiddenAgents > 0)
+                        cy += agentRowGap;
+                }
+
+                if (hiddenAgents > 0)
+                {
+                    string overflowText = hiddenAgents == 1 ? "+1 agente" : "+" + hiddenAgents + " agentes";
+                    var ovRect = new RectangleF(ix + 10f * s, cy, Math.Max(20f, iw - 10f * s), agentRowH);
+                    using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                    {
+                        Alignment = StringAlignment.Near,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                    })
+                    using (var br = new SolidBrush(TextMuted))
+                    {
+                        g.DrawString(overflowText, f.Tiny, br, ovRect, sf);
+                    }
                 }
             }
 
             return totalH;
+        }
+
+        private static void DrawCompactAgentRow(
+            Graphics g,
+            float x,
+            float y,
+            float w,
+            float h,
+            float s,
+            AgentActivity agent,
+            FontPack f)
+        {
+            if (agent == null)
+                return;
+
+            // Prefix ("P" for parent, "└" for subagent)
+            string prefix = agent.IsSubagent ? "└" : "P";
+            float prefixW = 10f * s;
+            var pRect = new RectangleF(x, y, prefixW, h);
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+            })
+            using (var pbr = new SolidBrush(agent.IsSubagent ? TextMuted : Color.FromArgb(220, 125, 211, 252)))
+            {
+                g.DrawString(prefix, agent.IsSubagent ? f.Tiny : f.TinyCaps, pbr, pRect, sf);
+            }
+
+            // Status dot (cyan Running, amber Waiting, green/neutral Completed/Idle)
+            float dotD = 5.2f * s;
+            float dotX = x + prefixW + 1.5f * s;
+            float dotY = y + (h - dotD) / 2f;
+            Color dotColor = agent.Status == ProjectActivityStatus.Running ? LiveCyan
+                           : agent.Status == ProjectActivityStatus.Waiting ? BarAmber
+                           : agent.Status == ProjectActivityStatus.Completed ? BarGreen
+                           : ColorOther;
+            DrawDot(g, dotColor, dotX, dotY, dotD);
+
+            float rightCursor = x + w;
+            float pillGap = 3f * s;
+            float chipH = Math.Min(h - 1f * s, 12f * s);
+            float chipY = y + (h - chipH) / 2f;
+
+            // Optional tier pill (ONLY when TierDisplay is non-empty; never invent a tier)
+            if (!string.IsNullOrWhiteSpace(agent.TierDisplay))
+            {
+                Color tierTxt, tierBg, tierBorder;
+                ResolveTierColors(agent.TierDisplay, out tierTxt, out tierBg, out tierBorder);
+                float maxTierW = Math.Max(28f * s, w * 0.24f);
+                float tw = DrawMiniChip(g, agent.TierDisplay.Trim(), rightCursor, chipY, chipH, maxTierW, f.TinyCaps, tierTxt, tierBg, tierBorder, s, alignRight: true);
+                rightCursor -= tw + pillGap;
+            }
+
+            // Model chip (when model is known)
+            if (!string.IsNullOrWhiteSpace(agent.ModelDisplay))
+            {
+                Color famCol = FamilyColor(ModelNames.FamilyOf(agent.ModelDisplay));
+                float maxModelW = Math.Max(46f * s, w * 0.42f);
+                float mw = DrawMiniChip(
+                    g,
+                    agent.ModelDisplay.Trim(),
+                    rightCursor,
+                    chipY,
+                    chipH,
+                    maxModelW,
+                    f.TinyCaps,
+                    Lighten(famCol, 0.35f),
+                    Color.FromArgb(24, famCol.R, famCol.G, famCol.B),
+                    Color.FromArgb(68, famCol.R, famCol.G, famCol.B),
+                    s,
+                    alignRight: true);
+                rightCursor -= mw + pillGap;
+            }
+
+            // Short agent label in remaining space on the left
+            float labelX = dotX + dotD + 4.5f * s;
+            float labelW = Math.Max(16f * s, rightCursor - labelX - 2f * s);
+            string label = !string.IsNullOrWhiteSpace(agent.Label) ? agent.Label.Trim() : agent.SessionId;
+            var labelRect = new RectangleF(labelX, y, labelW, h);
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var lbr = new SolidBrush(agent.IsRunning ? TextPrimary : TextSecondary))
+            {
+                g.DrawString(label, f.Tiny, lbr, labelRect, sf);
+            }
+        }
+
+        private static float DrawMiniChip(
+            Graphics g,
+            string text,
+            float anchorX,
+            float y,
+            float h,
+            float maxWidth,
+            Font font,
+            Color textColor,
+            Color bgColor,
+            Color borderColor,
+            float s,
+            bool alignRight)
+        {
+            float padX = 4f * s;
+            var measured = g.MeasureString(text, font);
+            float chipW = Math.Min(maxWidth, measured.Width + padX * 2f);
+            if (chipW < 14f * s) chipW = 14f * s;
+            float px = alignRight ? anchorX - chipW : anchorX;
+
+            var rect = new RectangleF(px, y, chipW, h);
+            using (var path = RoundRect(rect, Math.Min(h / 2f, 4f * s)))
+            {
+                using (var bg = new SolidBrush(bgColor)) g.FillPath(bg, path);
+                using (var pen = new Pen(borderColor, 1f)) g.DrawPath(pen, path);
+            }
+
+            var textRect = new RectangleF(px + padX * 0.65f, y, Math.Max(4f, chipW - padX * 1.3f), h);
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var br = new SolidBrush(textColor))
+            {
+                g.DrawString(text, font, br, textRect, sf);
+            }
+            return chipW;
+        }
+
+        private static void ResolveTierColors(string tier, out Color textColor, out Color bgColor, out Color borderColor)
+        {
+            string t = (tier ?? "").Trim().ToLowerInvariant();
+            if (t == "xhigh" || t == "x high")
+            {
+                textColor = Color.FromArgb(240, 216, 180, 254);
+                bgColor = Color.FromArgb(34, 168, 85, 247);
+                borderColor = Color.FromArgb(84, 168, 85, 247);
+            }
+            else if (t == "high")
+            {
+                textColor = Color.FromArgb(240, 125, 211, 252);
+                bgColor = Color.FromArgb(28, 56, 189, 248);
+                borderColor = Color.FromArgb(72, 56, 189, 248);
+            }
+            else if (t == "medium" || t == "med")
+            {
+                textColor = Color.FromArgb(240, 252, 211, 77);
+                bgColor = Color.FromArgb(26, 245, 158, 11);
+                borderColor = Color.FromArgb(68, 245, 158, 11);
+            }
+            else
+            {
+                textColor = TextSecondary;
+                bgColor = Color.FromArgb(20, 255, 255, 255);
+                borderColor = Color.FromArgb(44, 255, 255, 255);
+            }
         }
 
         private static float MeasureAndDrawQuotaGroup(

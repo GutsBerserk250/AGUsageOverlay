@@ -400,26 +400,47 @@ namespace AgUsage.Core
             });
         }
 
-        private static string BuildActivityFingerprint(ActivityReport act)
+        public static string BuildActivityFingerprint(ActivityReport act)
         {
             if (act == null || act.Projects == null || act.Projects.Count == 0)
                 return "0:0";
-            var sb = new System.Text.StringBuilder(256);
+            var sb = new System.Text.StringBuilder(384);
             sb.Append(act.RunningCount).Append(':').Append(act.Projects.Count);
             for (int i = 0; i < act.Projects.Count; i++)
             {
                 var p = act.Projects[i];
                 if (p == null) continue;
                 sb.Append('|').Append(p.SessionId)
+                  .Append(':').Append(p.ParentSessionId)
                   .Append(':').Append((int)p.Status)
                   .Append(':').Append(p.ProjectName)
                   .Append(':').Append(p.TaskTitle)
                   .Append(':').Append(p.ModelDisplay)
+                  .Append(':').Append(p.TierDisplay)
                   .Append(':').Append(p.CompletedSteps).Append('/').Append(p.TotalSteps)
                   .Append(':').Append(p.StepCount)
                   .Append(':').Append(p.SessionTokens)
                   .Append(':').Append(p.LastActivityUtc.Ticks)
                   .Append(':').Append(p.CurrentAction);
+
+                int agentCount = p.Agents != null ? p.Agents.Count : 0;
+                sb.Append("#A").Append(agentCount);
+                if (p.Agents != null)
+                {
+                    for (int a = 0; a < p.Agents.Count; a++)
+                    {
+                        var ag = p.Agents[a];
+                        if (ag == null) continue;
+                        sb.Append(';').Append(ag.SessionId)
+                          .Append(',').Append(ag.ParentSessionId)
+                          .Append(',').Append(ag.IsSubagent ? '1' : '0')
+                          .Append(',').Append(ag.Label)
+                          .Append(',').Append((int)ag.Status)
+                          .Append(',').Append(ag.ModelDisplay)
+                          .Append(',').Append(ag.TierDisplay)
+                          .Append(',').Append(ag.LastActivityUtc.Ticks);
+                    }
+                }
             }
             return sb.ToString();
         }
