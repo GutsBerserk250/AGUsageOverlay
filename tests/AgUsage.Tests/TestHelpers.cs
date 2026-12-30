@@ -208,6 +208,19 @@ namespace AgUsage.Tests
         private const int SQLITE_DONE = 101;
         private static readonly IntPtr SQLITE_TRANSIENT = new IntPtr(-1);
 
+        static TestSqliteDb()
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                NativeLibrary.SetDllImportResolver(typeof(TestSqliteDb).Assembly, (name, assembly, searchPath) =>
+                {
+                    if (name == Lib && NativeLibrary.TryLoad("winsqlite3.dll", assembly, searchPath, out IntPtr handle))
+                        return handle;
+                    return IntPtr.Zero;
+                });
+            }
+        }
+
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_open_v2(byte[] filename, out IntPtr db, int flags, IntPtr vfs);
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_close_v2(IntPtr db);
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr cb, IntPtr arg, out IntPtr err);

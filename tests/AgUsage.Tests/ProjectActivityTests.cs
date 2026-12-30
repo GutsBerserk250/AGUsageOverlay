@@ -414,12 +414,10 @@ namespace AgUsage.Tests
                 Assert.False(rDone.Projects[0].IsRunning);
                 Assert.Equal("ProyectoGrande", rDone.Projects[0].ProjectName);
 
-                // 4) Stopped (past RecentWindowMinutes)
+                // 4) Stopped (brain-only session past RecentWindowMinutes is dropped from active/recent list)
                 var rStopped = scanner.Scan(DateTime.UtcNow.AddMinutes(11), null, null);
                 Assert.Equal(0, rStopped.RunningCount);
-                Assert.Equal(ProjectActivityStatus.Idle, rStopped.Projects[0].Status);
-                Assert.Contains("Detenido", rStopped.Projects[0].CurrentAction);
-                Assert.Equal("ProyectoGrande", rStopped.Projects[0].ProjectName);
+                Assert.Empty(rStopped.Projects);
             }
         }
 
