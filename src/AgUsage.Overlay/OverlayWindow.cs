@@ -31,6 +31,7 @@ namespace AgUsage.Overlay
         private readonly int _showExistingMessage;
         private readonly Action _onShowExistingRequested;
         private readonly Timer _tickTimer;
+        private readonly Timer _animTimer;
         private readonly Timer _topMostWatchdog;
         private readonly uint _ownPid;
 
@@ -89,13 +90,24 @@ namespace AgUsage.Overlay
             BackColor = Color.Black;
             Size = _currentSize;
 
-            _tickTimer = new Timer { Interval = 1000 };
+            _tickTimer = new Timer { Interval = 15000 };
             _tickTimer.Tick += (_, __) =>
             {
-                if (Visible && _resizing == ResizeEdge.None && !_dragging)
+                if (Visible && _resizing == ResizeEdge.None && !_dragging && !_animTimer.Enabled)
                 {
                     RenderNow();
                 }
+            };
+
+            _animTimer = new Timer { Interval = MinimizedIndicator.AnimIntervalMs };
+            _animTimer.Tick += (_, __) =>
+            {
+                if (!Visible || _dragging || _resizing != ResizeEdge.None || !HasRunningProjects())
+                {
+                    _animTimer.Stop();
+                    return;
+                }
+                RenderNow();
             };
 
             // Dedicated Z-order watchdog: guarantees overlay stays above all normal/maximized apps
@@ -266,14 +278,34 @@ namespace AgUsage.Overlay
             return true;
         }
 
+        private bool HasRunningProjects()
+        {
+            return MinimizedIndicator.HasRunningProjects(_state);
+        }
+
+        private void UpdateAnimTimer()
+        {
+            bool shouldRun = MinimizedIndicator.ShouldAnimate(
+                _state,
+                Visible,
+                _dragging || _resizing != ResizeEdge.None);
+            if (shouldRun)
+            {
+                if (!_animTimer.Enabled)
+                    _animTimer.Start();
+            }
+            else if (_animTimer.Enabled)
+            {
+                _animTimer.Stop();
+            }
+        }
+
         public void SetState(UsageState state)
         {
             _state = state ?? new UsageState();
-            int desiredTick = (_state.Activity != null && _state.Activity.RunningCount > 0) ? 500 : 1000;
-            if (_tickTimer.Interval != desiredTick)
-                _tickTimer.Interval = desiredTick;
             _dirty = true;
-            if (Visible)
+            UpdateAnimTimer();
+            if (Visible && !_dragging && _resizing == ResizeEdge.None)
             {
                 RenderNow();
             }
@@ -330,11 +362,13 @@ namespace AgUsage.Overlay
             }
             EnsureTopMost(force: true);
             _tickTimer.Start();
+            UpdateAnimTimer();
             _topMostWatchdog.Start();
         }
 
         public void HideOverlay()
         {
+            _animTimer.Stop();
             _tickTimer.Stop();
             _topMostWatchdog.Stop();
             CancelPointerOps();
@@ -461,11 +495,14 @@ namespace AgUsage.Overlay
             Cursor = Cursors.Default;
             if (wasActive)
             {
+                if (_dirty && Visible)
+                    RenderNow();
                 _settings.OverlayX = Location.X;
                 _settings.OverlayY = Location.Y;
                 _settings.HasSavedPosition = true;
                 _onLayoutCommitted?.Invoke();
                 EnsureTopMost(force: true);
+                UpdateAnimTimer();
             }
         }
 
@@ -744,6 +781,7 @@ namespace AgUsage.Overlay
             if (edge != ResizeEdge.None)
             {
                 _resizing = edge;
+                _animTimer.Stop();
                 _dragStartScreen = Cursor.Position;
                 _dragStartLocation = Location;
                 _resizeStartWidth = _currentSize.Width;
@@ -756,6 +794,7 @@ namespace AgUsage.Overlay
 
             // Drag window
             _dragging = true;
+            _animTimer.Stop();
             _dragStartScreen = Cursor.Position;
             _dragStartLocation = Location;
             Capture = true;
@@ -852,6 +891,7 @@ namespace AgUsage.Overlay
                 _settings.HasSavedPosition = true;
                 _onLayoutCommitted?.Invoke();
                 EnsureTopMost(force: true);
+                UpdateAnimTimer();
                 return;
             }
 
@@ -859,11 +899,14 @@ namespace AgUsage.Overlay
             {
                 _dragging = false;
                 Capture = false;
+                if (_dirty && Visible)
+                    RenderNow();
                 _settings.OverlayX = Location.X;
                 _settings.OverlayY = Location.Y;
                 _settings.HasSavedPosition = true;
                 _onLayoutCommitted?.Invoke();
                 EnsureTopMost(force: true);
+                UpdateAnimTimer();
             }
         }
 
@@ -892,6 +935,8 @@ namespace AgUsage.Overlay
                 }
                 _topMostWatchdog.Stop();
                 _topMostWatchdog.Dispose();
+                _animTimer.Stop();
+                _animTimer.Dispose();
                 _tickTimer.Stop();
                 _tickTimer.Dispose();
             }

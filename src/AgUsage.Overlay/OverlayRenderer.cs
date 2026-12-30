@@ -209,12 +209,16 @@ namespace AgUsage.Overlay
                     float by = (pillH - badgeSize) / 2f;
                     DrawMiniBadge(g, padX, by, badgeSize, s);
 
-                    // Status dot
-                    Color dotColor = ResolveStatusColor(state);
+                    // Status dot (reused with subtle readable halo; buttons stay anchored on the right)
+                    var indicatorState = ResolveMinimizedIndicatorState(state);
+                    Color dotColor;
+                    Color haloColor;
+                    float haloExpand;
+                    ResolveMinimizedDotStyle(indicatorState, nowUtc, s, out dotColor, out haloColor, out haloExpand);
                     float dotD = 7f * s;
                     float curX = padX + badgeSize + 8f * s;
                     float dotY = (pillH - dotD) / 2f;
-                    DrawDot(g, Color.FromArgb(62, dotColor.R, dotColor.G, dotColor.B), curX - 2f * s, dotY - 2f * s, dotD + 4f * s);
+                    DrawDot(g, haloColor, curX - haloExpand, dotY - haloExpand, dotD + haloExpand * 2f);
                     DrawDot(g, dotColor, curX, dotY, dotD);
                     curX += dotD + 7f * s;
 
@@ -246,56 +250,58 @@ namespace AgUsage.Overlay
             };
         }
 
-        private static string BuildMinimizedSummary(UsageState state)
+        public static MinimizedIndicatorState ResolveMinimizedIndicatorState(UsageState state)
         {
-            var parts = new List<string>();
-            if (state.Activity != null && state.Activity.RunningCount > 0 && state.Activity.Projects != null && state.Activity.Projects.Count > 0)
+            return MinimizedIndicator.ResolveState(state);
+        }
+
+        public static string BuildMinimizedSummary(UsageState state)
+        {
+            return MinimizedIndicator.BuildSummary(state);
+        }
+
+        private static void ResolveMinimizedDotStyle(
+            MinimizedIndicatorState indicatorState,
+            DateTime nowUtc,
+            float s,
+            out Color dotColor,
+            out Color haloColor,
+            out float haloExpand)
+        {
+            if (indicatorState == MinimizedIndicatorState.Running)
             {
-                var p = state.Activity.Projects[0];
-                string prog = p.TotalSteps > 0
-                    ? " " + p.CompletedSteps + "/" + p.TotalSteps
-                    : (p.StepCount > 0 ? " P" + p.StepCount : "");
-                string name = string.IsNullOrEmpty(p.ProjectName) ? "Activo" : p.ProjectName;
-                if (name.Length > 14) name = name.Substring(0, 13) + "…";
-                parts.Add(name + prog);
+                double pulse = MinimizedIndicator.ComputePulseFactor(nowUtc);
+                double wave = (pulse - MinimizedIndicator.PulseMinAlpha)
+                            / (MinimizedIndicator.PulseMaxAlpha - MinimizedIndicator.PulseMinAlpha);
+                wave = Math.Max(0.0, Math.Min(1.0, wave));
+
+                int dotAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(255.0 * pulse)));
+                int haloAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(26.0 + 62.0 * wave)));
+                dotColor = Color.FromArgb(dotAlpha, LiveCyan.R, LiveCyan.G, LiveCyan.B);
+                haloColor = Color.FromArgb(haloAlpha, LiveCyan.R, LiveCyan.G, LiveCyan.B);
+                haloExpand = (float)(1.8 + 1.5 * wave) * s;
             }
-            if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok && state.Quota.Groups != null)
+            else if (indicatorState == MinimizedIndicatorState.Waiting)
             {
-                int quotaBudget = parts.Count > 0 ? 1 : 2;
-                int added = 0;
-                foreach (var grp in state.Quota.Groups)
-                {
-                    QuotaBucket wk = null;
-                    if (grp.Buckets != null)
-                    {
-                        foreach (var b in grp.Buckets)
-                        {
-                            if (b.IsWeekly && b.UsedFraction.HasValue) { wk = b; break; }
-                        }
-                    }
-                    if (wk != null)
-                    {
-                        string tag = grp.Family == ModelFamily.Gemini ? "G"
-                                   : grp.Family == ModelFamily.Claude ? "C"
-                                   : grp.Family == ModelFamily.Gpt ? "O" : "M";
-                        int usedPct = (int)Math.Round(wk.UsedFraction.Value * 100);
-                        parts.Add(tag + " " + usedPct + "%");
-                        added++;
-                    }
-                    if (added >= quotaBudget) break;
-                }
+                // Steady amber (#F59E0B), no blinking
+                dotColor = BarAmber;
+                haloColor = Color.FromArgb(62, BarAmber.R, BarAmber.G, BarAmber.B);
+                haloExpand = 2.0f * s;
             }
-            if (state.Tokens != null && state.Tokens.TotalTokens > 0)
+            else if (indicatorState == MinimizedIndicatorState.Completed)
             {
-                parts.Add(Fmt.Tokens(state.Tokens.TotalTokens));
+                // Steady neutral (#9AA0A6), no animation
+                dotColor = ColorOther;
+                haloColor = Color.FromArgb(36, ColorOther.R, ColorOther.G, ColorOther.B);
+                haloExpand = 2.0f * s;
             }
-            if (state.Updates != null && state.Updates.OverlayUpdateAvailable)
+            else
             {
-                parts.Add("↑v" + state.Updates.LatestOverlayVersion);
+                // Muted neutral (#9AA0A6), no animation
+                dotColor = Color.FromArgb(190, ColorOther.R, ColorOther.G, ColorOther.B);
+                haloColor = Color.FromArgb(22, ColorOther.R, ColorOther.G, ColorOther.B);
+                haloExpand = 2.0f * s;
             }
-            if (parts.Count == 0)
-                return "Antigravity · Uso semanal";
-            return string.Join(" · ", parts);
         }
 
         private static Color ResolveStatusColor(UsageState state)
