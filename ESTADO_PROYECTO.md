@@ -1,7 +1,13 @@
-# ESTADO_PROYECTO — AG Usage Overlay v1.3.0
+# ESTADO_PROYECTO — AG Usage Overlay v1.4.0 (local, pendiente prueba en vivo)
 
 **Actualizado:** 2026-12-29
-**Estado:** Liberada versión **v1.3.0** con corrección definitiva de ventana siempre encima (*TopMost* blindado con watchdog Z-order), detección en tiempo real de proyectos **en ejecución / esperando / finalizado / detenido**, respaldo completo en **GitHub + Google Drive organizado**, y **actualización en 1 clic** configurada vía GitHub Releases API.
+**Estado:** Completadas y verificadas en local las **Fases 0–5** (pendiente prueba en vivo por el usuario antes de `git push`, tag y respaldo en Google Drive):
+- **Fase 1 (`d2bc301`, tests Windows `1b8b667`):** Corrección crítica de detección en tiempo real (soporte real `transcript.jsonl`, caché de cabecera `64 KB` para `workspaceUris`/`sender`, cola `256 KB` UTF-8 segura, `SQLITE_READONLY`/`SQLITE_IOERR` en fallback de solo lectura, firma WAL con 5 frames intermedios, `MaxHotDbProbes`, `BuildActivityFingerprint` completo y `FileSystemWatcher.Error` + `InternalBufferSize = 64 KB`).
+- **Fase 2 (`8ba7133`):** Monitor compacto de actividad de Antigravity (correlación bidireccional `parentUuid ↔ childUuid`, herencia de `workspaceUris`/`ProjectName`, modelo y tier real vía `ModelNames.SplitBaseAndTier` sin mocks, máx. 2 proyectos y 3 filas de agente por proyecto, visible incluso con `"Compact": true`).
+- **Fase 3 (`ad467f6`):** Indicador visual en barra flotante semi-minimizada (`Running` cian `#38BDF8` con respiración suave ~4.5 FPS, `Waiting` ámbar `#F59E0B` fijo, `Completed`/`Idle` neutro `#9AA0A6` fijo) con `_animTimer` dedicado (`220` ms) que ejecuta `Stop()` inmediato sin `Running` o al ocultar/arrastrar. `TopMost`/Z-order blindado en `v1.3.0` sin cambios.
+- **Fase 4 (QA integral):** `dotnet test tests/AgUsage.Tests/AgUsage.Tests.csproj -c Release --nologo` → **120/124 aprobadas** (únicas 4 fallas esperadas de `/bin/chmod` en `ProviderAndEngineTests.cs`); `dotnet build src/AgUsage.Overlay/AgUsage.Overlay.csproj -c Release --nologo` → **0 errores, 0 advertencias**; `--selftest` → **OK**, `error.log = False`.
+- **Fase 5 (Security Gate):** `security_scan.py` → **`PASS | archivos=65 | CRITICAL=0 HIGH=0 MEDIUM=0`**; `security-auditor` (`pro`, solo lectura) → **`PASS` (`0 CRITICAL`, `0 HIGH`, 4 `MEDIUM` de endurecimiento opcional para próxima iteración)**.
+- **Base liberada anterior:** **v1.3.0** con corrección definitiva de ventana siempre encima (*TopMost* blindado con watchdog Z-order), respaldo en **GitHub + Google Drive** y **actualización en 1 clic**.
 
 ## Repositorio GitHub y actualización en 1 clic
 - **Repositorio:** `https://github.com/GutsBerserk250/AGUsageOverlay`
