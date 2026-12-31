@@ -1,12 +1,18 @@
-# ESTADO_PROYECTO — AG Usage Overlay v1.4.0 (local, pendiente prueba en vivo)
+# ESTADO_PROYECTO — AG Usage Overlay v1.4.1 (local, pendiente prueba en vivo)
 
-**Actualizado:** 2026-12-29
-**Estado:** Completadas y verificadas en local las **Fases 0–5** (pendiente prueba en vivo por el usuario antes de `git push`, tag y respaldo en Google Drive):
-- **Fase 1 (`d2bc301`, tests Windows `1b8b667`):** Corrección crítica de detección en tiempo real (soporte real `transcript.jsonl`, caché de cabecera `64 KB` para `workspaceUris`/`sender`, cola `256 KB` UTF-8 segura, `SQLITE_READONLY`/`SQLITE_IOERR` en fallback de solo lectura, firma WAL con 5 frames intermedios, `MaxHotDbProbes`, `BuildActivityFingerprint` completo y `FileSystemWatcher.Error` + `InternalBufferSize = 64 KB`).
-- **Fase 2 (`8ba7133`):** Monitor compacto de actividad de Antigravity (correlación bidireccional `parentUuid ↔ childUuid`, herencia de `workspaceUris`/`ProjectName`, modelo y tier real vía `ModelNames.SplitBaseAndTier` sin mocks, máx. 2 proyectos y 3 filas de agente por proyecto, visible incluso con `"Compact": true`).
-- **Fase 3 (`ad467f6`):** Indicador visual en barra flotante semi-minimizada (`Running` cian `#38BDF8` con respiración suave ~4.5 FPS, `Waiting` ámbar `#F59E0B` fijo, `Completed`/`Idle` neutro `#9AA0A6` fijo) con `_animTimer` dedicado (`220` ms) que ejecuta `Stop()` inmediato sin `Running` o al ocultar/arrastrar. `TopMost`/Z-order blindado en `v1.3.0` sin cambios.
-- **Fase 4 (QA integral):** `dotnet test tests/AgUsage.Tests/AgUsage.Tests.csproj -c Release --nologo` → **120/124 aprobadas** (únicas 4 fallas esperadas de `/bin/chmod` en `ProviderAndEngineTests.cs`); `dotnet build src/AgUsage.Overlay/AgUsage.Overlay.csproj -c Release --nologo` → **0 errores, 0 advertencias**; `--selftest` → **OK**, `error.log = False`.
-- **Fase 5 (Security Gate):** `security_scan.py` → **`PASS | archivos=65 | CRITICAL=0 HIGH=0 MEDIUM=0`**; `security-auditor` (`pro`, solo lectura) → **`PASS` (`0 CRITICAL`, `0 HIGH`, 4 `MEDIUM` de endurecimiento opcional para próxima iteración)**.
+**Actualizado:** 2026-12-30
+**Estado:** Completadas y verificadas en local las **Fases 0–3 de v1.4.1** (pendiente prueba en vivo por el usuario antes de `git push`, tag y respaldo en Google Drive):
+- **Fase 0 (Diagnóstico solo lectura):** Ubicación exacta de los 4 hallazgos `MEDIUM` de v1.4.0, 4 pruebas `/bin/chmod`, renderizado `UpdateLayeredWindow` + `AntiAliasGridFit`, `app.manifest` `PerMonitorV2` y 5 fricciones visuales.
+- **Fase 1 (`9f8f50e`):** Endurecimiento de los 4 hallazgos `MEDIUM` de seguridad y pruebas 100% verdes en Windows/Linux (`TempBaseDir` + `MaxSqliteCopyBytes = 128 MiB` + `CleanupStaleTempDirs`, `MaxCellBytes = 4 MiB` en `NativeSqlite.cs`, lock único en `RebuildWatchers`, ciclo de vida seguro de timers en `UsageEngine.cs` y `OverlayWindow.cs`, `CreateScript` dual `.cmd`/`.sh` y `SecurityHardeningTests.cs`).
+- **Fase 2 (`bd85fbb`):** Pulido visual Dark Glass y estabilidad en tiempo real (layout derecha-a-izquierda en `DrawCompactAgentRow`, sin `· App` duplicado, nombres legibles para subagentes, `ModelNames.UnifiedDisplay` en `TOKENS ESTA SEMANA`, indicador único de frescura + throttle visual `1000 ms`, cifras tabulares `DrawTabularNumber`, radios concéntricos `14/10/8/5 px`, *hairline* `1 px`, `UiScale` retrocompatible `0.85f..1.25f`, y `--selftest` ampliado con `overlay_narrow.png` y `overlay_waiting.png`).
+- **Fase 2.5 (`d02ad2c`):** Micro-pulido visual en `OverlayRenderer.cs` (punto decimal proporcional `0.42f * maxDigitW`, centrado exacto con `GenericTypographic` en `DrawPill`, y barra de progreso ámbar en estado `Waiting`).
+- **Fase 3 (QA consolidado + Security Gate):**
+  - `dotnet test tests/AgUsage.Tests/AgUsage.Tests.csproj -c Release --nologo` → **`161/161` superadas, `0` errores, `0` omitidas** (2 s).
+  - `dotnet build src/AgUsage.Overlay/AgUsage.Overlay.csproj -c Release --nologo` → **`0` advertencias, `0` errores** (`net48`).
+  - `AGUsageOverlay.exe` → **`449,536 bytes` (`439 KB`, `< 600 KB`)**.
+  - `AGUsageOverlay.exe --selftest` → **`EXIT=0`, `OK`**, cero entradas nuevas en `error.log`.
+  - `security_scan.py .` → **`PASS | archivos=71 | CRITICAL=0 HIGH=0 MEDIUM=0`**.
+  - `security-auditor` (`pro`, solo lectura) + revisión de diff `OverlayWindow.cs` → **`PASS`** (`0 CRITICAL`, `0 HIGH`, `0 MEDIUM`, 4 hallazgos `MEDIUM` de v1.4.0 cerrados, GDI+ en `using`, `TopMost`/Z-order v1.3.0 intacto; 3 observaciones `LOW` y 4 `INFO` no bloqueantes).
 - **Base liberada anterior:** **v1.3.0** con corrección definitiva de ventana siempre encima (*TopMost* blindado con watchdog Z-order), respaldo en **GitHub + Google Drive** y **actualización en 1 clic**.
 
 ## Repositorio GitHub y actualización en 1 clic
