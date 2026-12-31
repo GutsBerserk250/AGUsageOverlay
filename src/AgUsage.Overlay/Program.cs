@@ -149,7 +149,9 @@ namespace AgUsage.Overlay
                 onToggleMinimize: ToggleMinimize,
                 onHideRequested: HideOverlay,
                 onUpdateBannerClicked: OpenUpdateDialog,
-                isTopMostSuspensionAllowed: IsTopMostSuspensionAllowed);
+                isTopMostSuspensionAllowed: IsTopMostSuspensionAllowed,
+                onClearCompletedClicked: ClearCompletedProjects,
+                onDismissProjectClicked: DismissCompletedProject);
 
             _tray = new TrayController(
                 _settings,
@@ -166,12 +168,15 @@ namespace AgUsage.Overlay
                 onDialogSuspendTopMost: SetDialogTopMostSuspended,
                 onResetLayout: ResetLayout,
                 onSettingsChanged: OnSettingsChanged,
-                onExit: ExitApp);
+                onExit: ExitApp,
+                onClearCompleted: ClearCompletedProjects,
+                getCompletedCount: () => ProjectDismissalFilter.CountCompleted(_engine.Current != null ? _engine.Current.Activity : null));
 
             _hook = new KeyboardHook(_settings.Hotkey, _settings.SwallowHotkey, OnHotkeyPressed);
             _hook.Install();
 
             _engine.StateChanged += OnEngineStateChanged;
+            _engine.DismissedProjectsChanged += OnDismissedProjectsChanged;
 
             // Ensure handle exists so RegisterWindowMessage broadcasts are received even while hidden
             var _ = _overlay.Handle;
@@ -253,6 +258,49 @@ namespace AgUsage.Overlay
             {
                 SetDialogTopMostSuspended(false);
             }
+        }
+
+        private void OnDismissedProjectsChanged()
+        {
+            if (_exiting || _overlay.IsDisposed || !_overlay.IsHandleCreated) return;
+            try
+            {
+                _overlay.BeginInvoke((Action)(() =>
+                {
+                    if (_exiting || _overlay.IsDisposed) return;
+                    _settings.DismissedCompletedProjects = _engine.GetDismissedProjectsSnapshot();
+                    SettingsStore.Save(_settings);
+                    _tray.RefreshMenuChecks();
+                }));
+            }
+            catch { }
+        }
+
+        private void ClearCompletedProjects()
+        {
+            if (_exiting) return;
+            int cleared = _engine.DismissAllCompleted();
+            if (cleared > 0)
+            {
+                _settings.DismissedCompletedProjects = _engine.GetDismissedProjectsSnapshot();
+                SettingsStore.Save(_settings);
+            }
+            _overlay.SetStateImmediate(_engine.Current);
+            _tray.UpdateTooltip(_engine.Current);
+            _tray.RefreshMenuChecks();
+        }
+
+        private void DismissCompletedProject(string sessionId)
+        {
+            if (_exiting || string.IsNullOrWhiteSpace(sessionId)) return;
+            if (_engine.DismissProject(sessionId))
+            {
+                _settings.DismissedCompletedProjects = _engine.GetDismissedProjectsSnapshot();
+                SettingsStore.Save(_settings);
+            }
+            _overlay.SetStateImmediate(_engine.Current);
+            _tray.UpdateTooltip(_engine.Current);
+            _tray.RefreshMenuChecks();
         }
 
         private void OnEngineStateChanged(UsageState state)
@@ -455,6 +503,7 @@ namespace AgUsage.Overlay
             try { _updateCts.Cancel(); } catch { }
             try { _updateTimer.Dispose(); } catch { }
             try { _engine.StateChanged -= OnEngineStateChanged; } catch { }
+            try { _engine.DismissedProjectsChanged -= OnDismissedProjectsChanged; } catch { }
             try { _hook.Dispose(); } catch { }
             try { _engine.Dispose(); } catch { }
             try { _overlay.HideOverlay(); _overlay.Dispose(); } catch { }

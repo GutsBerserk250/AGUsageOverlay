@@ -101,6 +101,9 @@ namespace AgUsage.Core
             public ulong LastTaskSig;
             public long LastTranscriptSize;
             public ulong LastTranscriptSig;
+            public int LastCompletedSteps;
+            public int LastTotalSteps;
+            public ProjectActivityStatus LastStatus;
             public DateTime LastObservedChangeUtc;
             public bool WasRunning;
         }
@@ -344,7 +347,28 @@ namespace AgUsage.Core
         {
             SummaryMeta meta;
             summaries.TryGetValue(sessionId, out meta);
-            DateTime effectiveWrite = UpdateChangeTrack(sessionId, 0, 0, 0, 0, brain.TaskSize, brain.TaskSig, brain.TranscriptSize, brain.TranscriptSig, latestBrain, now);
+            ProjectActivityStatus rawActiveStatus = ClassifyStatus(
+                quick: null,
+                brain: brain,
+                completed: brain.CompletedSteps,
+                total: brain.TotalSteps,
+                hasInProgress: brain.HasInProgressStep,
+                ageSec: 0);
+            DateTime effectiveWrite = UpdateChangeTrack(
+                sessionId,
+                0,
+                0,
+                0,
+                0,
+                brain.TaskSize,
+                brain.TaskSig,
+                brain.TranscriptSize,
+                brain.TranscriptSig,
+                brain.CompletedSteps,
+                brain.TotalSteps,
+                rawActiveStatus,
+                latestBrain,
+                now);
             double ageSec = Math.Max(0, (now - effectiveWrite).TotalSeconds);
 
             var status = ClassifyStatus(
@@ -431,21 +455,6 @@ namespace AgUsage.Core
                 if (brain.TranscriptMtimeUtc > lastAct) lastAct = brain.TranscriptMtimeUtc;
             }
 
-            DateTime effectiveWrite = UpdateChangeTrack(
-                sid,
-                c.DbSize,
-                c.WalSize,
-                c.WalSig,
-                quick.StepCount,
-                brain != null ? brain.TaskSize : 0,
-                brain != null ? brain.TaskSig : 0UL,
-                brain != null ? brain.TranscriptSize : 0,
-                brain != null ? brain.TranscriptSig : 0UL,
-                lastAct,
-                nowUtc);
-
-            double ageSec = Math.Max(0, (nowUtc - effectiveWrite).TotalSeconds);
-
             int completed = 0;
             int total = 0;
             bool hasInProgress = false;
@@ -462,6 +471,28 @@ namespace AgUsage.Core
                 total = quick.TotalSteps;
                 hasInProgress = quick.HasInProgressStep;
             }
+
+            // Evaluate status without age so residual DB/WAL writes on already-Completed
+            // sessions (including those older than 10 min) are reliably recognized.
+            ProjectActivityStatus rawActiveStatus = ClassifyStatus(quick, brain, completed, total, hasInProgress, 0);
+
+            DateTime effectiveWrite = UpdateChangeTrack(
+                sid,
+                c.DbSize,
+                c.WalSize,
+                c.WalSig,
+                quick.StepCount,
+                brain != null ? brain.TaskSize : 0,
+                brain != null ? brain.TaskSig : 0UL,
+                brain != null ? brain.TranscriptSize : 0,
+                brain != null ? brain.TranscriptSig : 0UL,
+                completed,
+                total,
+                rawActiveStatus,
+                lastAct,
+                nowUtc);
+
+            double ageSec = Math.Max(0, (nowUtc - effectiveWrite).TotalSeconds);
 
             ProjectActivityStatus status = ClassifyStatus(quick, brain, completed, total, hasInProgress, ageSec);
             SetSessionWasRunning(sid, status == ProjectActivityStatus.Running);
@@ -1019,6 +1050,9 @@ namespace AgUsage.Core
             ulong taskSig,
             long transcriptSize,
             ulong transcriptSig,
+            int completedSteps,
+            int totalSteps,
+            ProjectActivityStatus rawActiveStatus,
             DateTime fileMtimeUtc,
             DateTime nowUtc)
         {
@@ -1037,10 +1071,37 @@ namespace AgUsage.Core
                         LastTaskSig = taskSig,
                         LastTranscriptSize = transcriptSize,
                         LastTranscriptSig = transcriptSig,
+                        LastCompletedSteps = completedSteps,
+                        LastTotalSteps = totalSteps,
+                        LastStatus = rawActiveStatus,
                         LastObservedChangeUtc = fileMtimeUtc,
                     };
                     _changeTrack[sessionId] = tr;
                     return fileMtimeUtc;
+                }
+
+                bool progressChanged = tr.LastCompletedSteps != completedSteps
+                                    || tr.LastTotalSteps != totalSteps;
+                bool transcriptChanged = tr.LastTranscriptSize != transcriptSize
+                                      || tr.LastTranscriptSig != transcriptSig;
+                bool returnedToActive = rawActiveStatus == ProjectActivityStatus.Running
+                                     || rawActiveStatus == ProjectActivityStatus.Waiting;
+
+                // Ignore residual DB/WAL writes or timestamp touches on already-Completed
+                // conversations when there is no real progress, transcript change, or return
+                // to Running/Waiting — prevents stale projects jumping to "Finalizado · hace 5 s".
+                if (tr.LastStatus == ProjectActivityStatus.Completed
+                    && !progressChanged
+                    && !transcriptChanged
+                    && !returnedToActive)
+                {
+                    tr.LastDbSize = dbSize;
+                    tr.LastWalSize = walSize;
+                    tr.LastWalSig = walSig;
+                    tr.LastStepCount = stepCount;
+                    tr.LastTaskSize = taskSize;
+                    tr.LastTaskSig = taskSig;
+                    return tr.LastObservedChangeUtc;
                 }
 
                 bool changed = tr.LastDbSize != dbSize
@@ -1050,7 +1111,9 @@ namespace AgUsage.Core
                             || tr.LastTaskSize != taskSize
                             || tr.LastTaskSig != taskSig
                             || tr.LastTranscriptSize != transcriptSize
-                            || tr.LastTranscriptSig != transcriptSig;
+                            || tr.LastTranscriptSig != transcriptSig
+                            || progressChanged
+                            || tr.LastStatus != rawActiveStatus;
 
                 if (changed)
                 {
@@ -1062,6 +1125,9 @@ namespace AgUsage.Core
                     tr.LastTaskSig = taskSig;
                     tr.LastTranscriptSize = transcriptSize;
                     tr.LastTranscriptSig = transcriptSig;
+                    tr.LastCompletedSteps = completedSteps;
+                    tr.LastTotalSteps = totalSteps;
+                    tr.LastStatus = rawActiveStatus;
                     // On NTFS when fileMtime lags behind an actual byte write, use nowUtc!
                     tr.LastObservedChangeUtc = fileMtimeUtc > nowUtc ? fileMtimeUtc : nowUtc;
                 }

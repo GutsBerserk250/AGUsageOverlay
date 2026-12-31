@@ -163,6 +163,9 @@ namespace AgUsage.Overlay
             var waitingState = BuildWaitingState(nowUtc);
             RenderToFile(waitingState, settings, nowUtc, Path.Combine(outDir, "overlay_waiting.png"));
 
+            // Validate Phase 2.6 layout hitboxes for "Limpiar", individual "×", and section collapse
+            ValidateDismissLayoutAndCollapse(demoState, narrowState, waitingState, finishedState, settings, narrowSettings, nowUtc);
+
             // Verify all required selftest PNG outputs exist and have valid dimensions
             string[] required =
             {
@@ -249,10 +252,107 @@ namespace AgUsage.Overlay
                                 LastActivityUtc = nowUtc.AddSeconds(-4),
                             },
                         }
+                    },
+                    new ProjectActivity
+                    {
+                        SessionId = "narrow-done-01",
+                        ProjectName = "AGUsageOverlay_Proyecto_Finalizado_Largo",
+                        TaskTitle = "Revisión visual del botón × sin solapamiento",
+                        CurrentAction = "Tarea finalizada · sistema detenido",
+                        Client = "App",
+                        ModelDisplay = "Gemini Helium",
+                        Status = ProjectActivityStatus.Completed,
+                        CompletedSteps = 0,
+                        TotalSteps = 0,
+                        StepCount = 14,
+                        SessionTokens = 185_000,
+                        LastActivityUtc = nowUtc.AddSeconds(-42),
                     }
                 }
             };
             return baseState;
+        }
+
+        private static void ValidateDismissLayoutAndCollapse(
+            UsageState demoState,
+            UsageState narrowState,
+            UsageState waitingState,
+            UsageState finishedState,
+            AppSettings settings,
+            AppSettings narrowSettings,
+            DateTime nowUtc)
+        {
+            using (var demoRes = DisposableRender(demoState, settings, nowUtc, out var demoLayout))
+            {
+                if (demoLayout.ClearCompletedRect.IsEmpty)
+                    throw new InvalidOperationException("overlay_demo must expose ClearCompletedRect.");
+                if (demoLayout.DismissProjectHits.Count != 1 || demoLayout.DismissProjectHits[0].SessionId != "demo-recent-02")
+                    throw new InvalidOperationException("overlay_demo must expose exactly 1 dismiss '×' button on Completed project demo-recent-02.");
+                EnsureRectInside(demoLayout.ClearCompletedRect, demoRes.Width, demoRes.Height, "demo.ClearCompletedRect");
+                EnsureRectInside(demoLayout.DismissProjectHits[0].Rect, demoRes.Width, demoRes.Height, "demo.DismissProjectHits[0]");
+            }
+
+            using (var narrowRes = DisposableRender(narrowState, narrowSettings, nowUtc, out var narrowLayout))
+            {
+                if (narrowLayout.ClearCompletedRect.IsEmpty)
+                    throw new InvalidOperationException("overlay_narrow must expose ClearCompletedRect.");
+                if (narrowLayout.DismissProjectHits.Count != 1 || narrowLayout.DismissProjectHits[0].SessionId != "narrow-done-01")
+                    throw new InvalidOperationException("overlay_narrow must expose exactly 1 dismiss '×' button on Completed project narrow-done-01.");
+                EnsureRectInside(narrowLayout.ClearCompletedRect, narrowRes.Width, narrowRes.Height, "narrow.ClearCompletedRect");
+                EnsureRectInside(narrowLayout.DismissProjectHits[0].Rect, narrowRes.Width, narrowRes.Height, "narrow.DismissProjectHits[0]");
+            }
+
+            using (var waitRes = DisposableRender(waitingState, settings, nowUtc, out var waitLayout))
+            {
+                if (!waitLayout.ClearCompletedRect.IsEmpty)
+                    throw new InvalidOperationException("overlay_waiting must NOT expose ClearCompletedRect.");
+                if (waitLayout.DismissProjectHits.Count != 0)
+                    throw new InvalidOperationException("overlay_waiting must NOT expose dismiss '×' buttons.");
+            }
+
+            int finishedHeight;
+            using (var finBmp = DisposableRender(finishedState, settings, nowUtc, out var finLayout))
+            {
+                finishedHeight = finBmp.Height;
+                if (finLayout.ClearCompletedRect.IsEmpty || finLayout.DismissProjectHits.Count != 1)
+                    throw new InvalidOperationException("overlay_finished_idle must expose ClearCompletedRect and 1 dismiss button.");
+            }
+
+            var clearedSettings = new AppSettings
+            {
+                ScalePercent = settings.ScalePercent,
+                OpacityPercent = settings.OpacityPercent,
+                ShowTokenBreakdown = settings.ShowTokenBreakdown,
+                Compact = settings.Compact,
+                Hotkey = settings.Hotkey,
+                WeekMode = settings.WeekMode,
+                DismissedCompletedProjects = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    {
+                        "demo-done-01",
+                        ProjectDismissalFilter.CreateEntry(finishedState.Activity.Projects[0], nowUtc)
+                    }
+                }
+            };
+            using (var clearedBmp = DisposableRender(finishedState, clearedSettings, nowUtc, out var clearedLayout))
+            {
+                if (!clearedLayout.ClearCompletedRect.IsEmpty || clearedLayout.DismissProjectHits.Count != 0)
+                    throw new InvalidOperationException("Cleared state must NOT expose ClearCompletedRect or dismiss buttons.");
+                if (clearedBmp.Height >= finishedHeight)
+                    throw new InvalidOperationException("Cleared state must collapse ACTIVIDAD DE PROYECTOS and shrink window height.");
+            }
+        }
+
+        private static Bitmap DisposableRender(UsageState state, AppSettings settings, DateTime nowUtc, out OverlayRenderResult layout)
+        {
+            layout = OverlayRenderer.RenderWithLayout(state, settings, nowUtc, 1f);
+            return layout.Bitmap;
+        }
+
+        private static void EnsureRectInside(Rectangle rect, int width, int height, string name)
+        {
+            if (rect.Width <= 0 || rect.Height <= 0 || rect.Left < 0 || rect.Top < 0 || rect.Right > width || rect.Bottom > height)
+                throw new InvalidOperationException(name + " out of bounds: " + rect + " vs " + width + "x" + height);
         }
 
         private static UsageState BuildWaitingState(DateTime nowUtc)

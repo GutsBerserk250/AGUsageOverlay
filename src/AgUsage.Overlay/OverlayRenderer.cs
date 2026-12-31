@@ -15,6 +15,14 @@ namespace AgUsage.Overlay
         Minimize,
         Close,
         UpdateBanner,
+        ClearCompleted,
+        DismissProject,
+    }
+
+    public sealed class DismissProjectHit
+    {
+        public string SessionId { get; set; } = "";
+        public Rectangle Rect { get; set; }
     }
 
     public sealed class OverlayRenderResult
@@ -25,6 +33,8 @@ namespace AgUsage.Overlay
         public Rectangle CloseRect { get; set; }
         public Rectangle UpdateBannerRect { get; set; }
         public Rectangle ResizeGripRect { get; set; }
+        public Rectangle ClearCompletedRect { get; set; }
+        public List<DismissProjectHit> DismissProjectHits { get; set; } = new List<DismissProjectHit>();
     }
 
     public static class OverlayRenderer
@@ -96,11 +106,32 @@ namespace AgUsage.Overlay
             AppSettings settings,
             DateTime nowUtc,
             float dpiScale = 1f,
-            OverlayHoverTarget hover = OverlayHoverTarget.None)
+            OverlayHoverTarget hover = OverlayHoverTarget.None,
+            string hoveredDismissSessionId = null)
         {
             if (state == null) state = new UsageState();
             if (settings == null) settings = new AppSettings();
             if (dpiScale < 0.5f || dpiScale > 4f) dpiScale = 1f;
+
+            // Ensure all views (expanded, compact, minimized, narrow) reflect non-dismissed projects.
+            List<string> unusedReappeared;
+            var filteredActivity = ProjectDismissalFilter.ApplyFilter(
+                state.Activity,
+                settings.DismissedCompletedProjects,
+                out unusedReappeared);
+            if (!ReferenceEquals(filteredActivity, state.Activity))
+            {
+                state = new UsageState
+                {
+                    Quota = state.Quota,
+                    Tokens = state.Tokens,
+                    Activity = filteredActivity,
+                    Updates = state.Updates,
+                    QuotaRefreshing = state.QuotaRefreshing,
+                    TokensRefreshing = state.TokensRefreshing,
+                    UpdatedUtc = state.UpdatedUtc,
+                };
+            }
 
             float userScale = Math.Max(75, Math.Min(180, settings.ScalePercent)) / 100f;
             float uiScale = AppSettings.ClampUiScale(settings.UiScale);
@@ -130,7 +161,7 @@ namespace AgUsage.Overlay
                 ConfigureGraphics(mg);
                 using (var fonts = new FontPack(s))
                 {
-                    height = LayoutAndPaint(mg, width, 0, s, state, settings, nowUtc, compact, modelRows, fonts, false, hover, hit);
+                    height = LayoutAndPaint(mg, width, 0, s, state, settings, nowUtc, compact, modelRows, fonts, false, hover, hoveredDismissSessionId, hit);
                 }
             }
 
@@ -143,7 +174,7 @@ namespace AgUsage.Overlay
                 ConfigureGraphics(g);
                 using (var fonts = new FontPack(s))
                 {
-                    LayoutAndPaint(g, width, finalHeight, s, state, settings, nowUtc, compact, modelRows, fonts, true, hover, hit);
+                    LayoutAndPaint(g, width, finalHeight, s, state, settings, nowUtc, compact, modelRows, fonts, true, hover, hoveredDismissSessionId, hit);
                 }
             }
 
@@ -155,6 +186,8 @@ namespace AgUsage.Overlay
                 CloseRect = hit.CloseRect,
                 UpdateBannerRect = hit.UpdateBannerRect,
                 ResizeGripRect = hit.ResizeGripRect,
+                ClearCompletedRect = hit.ClearCompletedRect,
+                DismissProjectHits = hit.DismissProjectHits,
             };
         }
 
@@ -165,6 +198,8 @@ namespace AgUsage.Overlay
             public Rectangle CloseRect;
             public Rectangle UpdateBannerRect;
             public Rectangle ResizeGripRect;
+            public Rectangle ClearCompletedRect;
+            public List<DismissProjectHit> DismissProjectHits = new List<DismissProjectHit>();
         }
 
         private static OverlayRenderResult RenderMinimizedPill(
@@ -248,6 +283,8 @@ namespace AgUsage.Overlay
                 CloseRect = hit.CloseRect,
                 UpdateBannerRect = Rectangle.Empty,
                 ResizeGripRect = Rectangle.Empty,
+                ClearCompletedRect = Rectangle.Empty,
+                DismissProjectHits = new List<DismissProjectHit>(),
             };
         }
 
@@ -337,6 +374,7 @@ namespace AgUsage.Overlay
             FontPack f,
             bool paint,
             OverlayHoverTarget hover,
+            string hoveredDismissSessionId,
             LayoutHitboxes hit)
         {
             float padX = 16f * s;
@@ -366,11 +404,11 @@ namespace AgUsage.Overlay
             }
 
             // ===== SECTION: ACTIVIDAD DE PROYECTOS (LIVE) =====
-            if (settings.ShowProjectActivity)
+            if (settings.ShowProjectActivity && HasEligibleProjects(state.Activity))
             {
                 if (paint) DrawDivider(g, padX, y, contentW);
                 y += (compact ? 7f : 9f) * s;
-                float actH = MeasureAndDrawProjectActivity(g, padX, y, contentW, s, state.Activity, nowUtc, compact, f, paint);
+                float actH = MeasureAndDrawProjectActivity(g, padX, y, contentW, s, state.Activity, nowUtc, compact, f, paint, hover, hoveredDismissSessionId, hit);
                 y += actH + (compact ? 8f : 10f) * s;
             }
 
@@ -817,6 +855,25 @@ namespace AgUsage.Overlay
             }
         }
 
+        private static bool HasEligibleProjects(ActivityReport activity)
+        {
+            if (activity == null || activity.Projects == null)
+                return false;
+            for (int i = 0; i < activity.Projects.Count; i++)
+            {
+                var p = activity.Projects[i];
+                if (p == null) continue;
+                if (p.IsRunning
+                    || p.Status == ProjectActivityStatus.Waiting
+                    || p.Status == ProjectActivityStatus.Completed
+                    || p.Status == ProjectActivityStatus.Recent)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static float MeasureAndDrawProjectActivity(
             Graphics g,
             float x,
@@ -827,11 +884,15 @@ namespace AgUsage.Overlay
             DateTime nowUtc,
             bool compact,
             FontPack f,
-            bool paint)
+            bool paint,
+            OverlayHoverTarget hover,
+            string hoveredDismissSessionId,
+            LayoutHitboxes hit)
         {
             int runningCount = activity != null ? activity.RunningCount : 0;
             var visibleProjects = new List<ProjectActivity>();
             int eligibleCount = 0;
+            int completedTotalCount = 0;
             if (activity != null && activity.Projects != null)
             {
                 for (int i = 0; i < activity.Projects.Count; i++)
@@ -845,11 +906,20 @@ namespace AgUsage.Overlay
                     if (!eligible) continue;
 
                     eligibleCount++;
+                    if (p.Status == ProjectActivityStatus.Completed)
+                        completedTotalCount++;
                     if (visibleProjects.Count < MaxVisibleProjects)
                         visibleProjects.Add(p);
                 }
             }
             int hiddenProjects = Math.Max(0, eligibleCount - visibleProjects.Count);
+
+            if (eligibleCount == 0)
+            {
+                if (hit != null)
+                    hit.ClearCompletedRect = Rectangle.Empty;
+                return 0f;
+            }
 
             float startY = y;
 
@@ -857,14 +927,56 @@ namespace AgUsage.Overlay
             float secH = 16f * s;
             if (paint)
             {
-                DrawSectionLabel(g, runningCount > 0 ? "PROYECTOS EN EJECUCIÓN" : "ACTIVIDAD DE PROYECTOS", x, y + 1f * s, f.Section);
+                float rightCursor = x + w;
+
+                // Show subtle "Limpiar" button only when at least 1 Completed project exists
+                // (visible or hidden behind "+N proyectos más").
+                if (completedTotalCount > 0)
+                {
+                    bool clearHovered = hover == OverlayHoverTarget.ClearCompleted;
+                    Color clearTxt = clearHovered ? TextPrimary : TextSecondary;
+                    Color clearBg = clearHovered
+                        ? Color.FromArgb(46, 255, 255, 255)
+                        : Color.FromArgb(18, 255, 255, 255);
+                    Color clearBorder = clearHovered
+                        ? Color.FromArgb(98, 255, 255, 255)
+                        : Color.FromArgb(38, 255, 255, 255);
+
+                    var clearRectF = MeasureAndDrawActionPill(
+                        g,
+                        "Limpiar",
+                        rightCursor,
+                        y - 1.5f * s,
+                        f.TinyBold,
+                        clearTxt,
+                        clearBg,
+                        clearBorder,
+                        s,
+                        alignRight: true);
+                    if (hit != null)
+                        hit.ClearCompletedRect = Rectangle.Round(clearRectF);
+                    rightCursor = clearRectF.X - 5f * s;
+                }
+                else if (hit != null)
+                {
+                    hit.ClearCompletedRect = Rectangle.Empty;
+                }
+
                 if (runningCount > 0)
                 {
                     string pillText = runningCount == 1 ? "• 1 activo" : "• " + runningCount + " activos";
-                    DrawPill(g, pillText, x + w, y - 1.5f * s, f.TinyBold,
+                    var activeRectF = MeasureAndDrawActionPill(
+                        g,
+                        pillText,
+                        rightCursor,
+                        y - 1.5f * s,
+                        f.TinyBold,
                         Color.FromArgb(240, 125, 211, 252),
                         Color.FromArgb(30, 56, 189, 248),
-                        Color.FromArgb(72, 56, 189, 248), s, alignRight: true);
+                        Color.FromArgb(72, 56, 189, 248),
+                        s,
+                        alignRight: true);
+                    rightCursor = activeRectF.X - 6f * s;
                 }
                 else
                 {
@@ -872,46 +984,35 @@ namespace AgUsage.Overlay
                     bool hasCompleted = visibleProjects.Count > 0 && visibleProjects[0].Status == ProjectActivityStatus.Completed;
                     string idleLabel = hasWaiting ? "esperando" : (hasCompleted ? "finalizado" : "detenido");
                     Color idleCol = hasWaiting ? BarAmber : (hasCompleted ? BarGreen : TextMuted);
-                    DrawRightText(g, idleLabel, x + w, y + 0.5f * s, f.Tiny, idleCol);
+                    var idleSz = g.MeasureString(idleLabel, f.Tiny);
+                    DrawRightText(g, idleLabel, rightCursor, y + 0.5f * s, f.Tiny, idleCol);
+                    rightCursor -= idleSz.Width + 6f * s;
+                }
+
+                bool tightHeader = w < 290f * s && completedTotalCount > 0 && runningCount > 0;
+                string secTitle = runningCount > 0
+                    ? (tightHeader ? "PROYECTOS" : "PROYECTOS EN EJECUCIÓN")
+                    : (w < 290f * s && completedTotalCount > 0 ? "ACTIVIDAD" : "ACTIVIDAD DE PROYECTOS");
+                float labelAvailW = Math.Max(20f * s, rightCursor - x);
+                using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Near,
+                    Trimming = StringTrimming.EllipsisCharacter,
+                })
+                using (var sbr = new SolidBrush(TextSecondary))
+                {
+                    g.DrawString(secTitle, f.Section, sbr, new RectangleF(x, y + 1f * s, labelAvailW, secH), sf);
                 }
             }
             y += secH + (compact ? 5f : 6f) * s;
-
-            if (visibleProjects.Count == 0)
-            {
-                float idleH = (compact ? 24f : 26f) * s;
-                if (paint)
-                {
-                    var rect = new RectangleF(x, y, w, idleH);
-                    using (var path = RoundRect(rect, 10f * s))
-                    {
-                        using (var br = new SolidBrush(CardSurface)) g.FillPath(br, path);
-                        using (var pen = new Pen(CardBorder, 1f)) g.DrawPath(pen, path);
-                    }
-                    float dotD = 6.5f * s;
-                    DrawDot(g, Color.FromArgb(140, ColorOther.R, ColorOther.G, ColorOther.B), x + 10f * s, y + (idleH - dotD) / 2f, dotD);
-                    var tr = new RectangleF(x + 22f * s, y, w - 30f * s, idleH);
-                    using (var sf = new StringFormat(StringFormatFlags.NoWrap)
-                    {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Center,
-                        Trimming = StringTrimming.EllipsisCharacter,
-                    })
-                    using (var br = new SolidBrush(TextMuted))
-                    {
-                        g.DrawString("Sin proyectos ejecutándose ahora · monitoreo en vivo", f.Tiny, br, tr, sf);
-                    }
-                }
-                y += idleH;
-                return y - startY;
-            }
 
             // Smooth 0..1 breathing/scanning phase from current clock
             double phase = (nowUtc.Ticks / TimeSpan.TicksPerMillisecond % 2000L) / 2000.0;
 
             for (int i = 0; i < visibleProjects.Count; i++)
             {
-                float ch = MeasureAndDrawProjectCard(g, x, y, w, s, visibleProjects[i], nowUtc, phase, compact, f, paint);
+                float ch = MeasureAndDrawProjectCard(g, x, y, w, s, visibleProjects[i], nowUtc, phase, compact, f, paint, hover, hoveredDismissSessionId, hit);
                 y += ch;
                 if (i < visibleProjects.Count - 1)
                     y += (compact ? 5f : 6f) * s;
@@ -984,7 +1085,10 @@ namespace AgUsage.Overlay
             double phase,
             bool compact,
             FontPack f,
-            bool paint)
+            bool paint,
+            OverlayHoverTarget hover,
+            string hoveredDismissSessionId,
+            LayoutHitboxes hit)
         {
             bool running = proj.IsRunning;
             bool completed = proj.Status == ProjectActivityStatus.Completed;
@@ -1092,9 +1196,38 @@ namespace AgUsage.Overlay
                 rightColor = TextSecondary;
             }
 
+            // Right-to-left reservation on Row 1:
+            // [optional '×' dismiss button on Completed ONLY] -> gap -> rightMetric -> gap -> title
+            float metricRight = ix + iw;
+            if (completed)
+            {
+                float dismissSize = (compact ? 14f : 15f) * s;
+                float dismissGap = 5f * s;
+                float dismissY = cy + (row1H - dismissSize) / 2f;
+                var dismissRectF = new RectangleF(ix + iw - dismissSize, dismissY, dismissSize, dismissSize);
+                bool dismissHovered = hover == OverlayHoverTarget.DismissProject
+                                      && !string.IsNullOrEmpty(proj.SessionId)
+                                      && string.Equals(hoveredDismissSessionId, proj.SessionId, StringComparison.OrdinalIgnoreCase);
+
+                DrawDismissProjectButton(g, dismissRectF, s, dismissHovered);
+                if (hit != null && !string.IsNullOrEmpty(proj.SessionId))
+                {
+                    hit.DismissProjectHits.Add(new DismissProjectHit
+                    {
+                        SessionId = proj.SessionId,
+                        Rect = Rectangle.Round(dismissRectF),
+                    });
+                }
+                metricRight = dismissRectF.X - dismissGap;
+            }
+
             var rightSz = g.MeasureString(rightMetric, f.TinyBold);
             float nameLeft = ix + dotD + 6.5f * s;
-            float nameAvailW = Math.Max(40f, (ix + iw) - nameLeft - rightSz.Width - 8f * s);
+            float availRow1 = Math.Max(20f * s, metricRight - nameLeft);
+            float minTitleReserve = Math.Min(44f * s, availRow1 * 0.36f);
+            float maxMetricW = Math.Max(34f * s, availRow1 - minTitleReserve - 6f * s);
+            float metricW = Math.Min((float)Math.Ceiling(rightSz.Width) + 2f, maxMetricW);
+            float nameAvailW = Math.Max(20f * s, metricRight - metricW - 6f * s - nameLeft);
 
             string headerLabel = ProjectActivity.FormatProjectHeader(proj.ProjectName, proj.Client);
 
@@ -1110,7 +1243,17 @@ namespace AgUsage.Overlay
                 g.DrawString(headerLabel, f.SmallBold, br, nameRect, sf);
             }
 
-            DrawRightText(g, rightMetric, ix + iw, cy + 1f * s, f.TinyBold, rightColor);
+            var metricRect = new RectangleF(metricRight - metricW, cy, metricW, row1H);
+            using (var msf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Far,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+            })
+            using (var mbr = new SolidBrush(rightColor))
+            {
+                g.DrawString(rightMetric, f.TinyBold, mbr, metricRect, msf);
+            }
             cy += row1H;
 
             // Row 2: Task title + session tokens
@@ -2025,6 +2168,61 @@ namespace AgUsage.Overlay
             using (var br = new SolidBrush(color))
             {
                 g.DrawString(text, font, br, rightX - sz.Width, y);
+            }
+        }
+
+        private static void DrawDismissProjectButton(Graphics g, RectangleF rect, float s, bool hovered)
+        {
+            using (var path = RoundRect(rect, Math.Min(rect.Height / 2f, 4f * s)))
+            {
+                Color bg = hovered ? Color.FromArgb(135, 239, 68, 68) : Color.FromArgb(16, 255, 255, 255);
+                Color border = hovered ? Color.FromArgb(170, 239, 68, 68) : Color.FromArgb(30, 255, 255, 255);
+                using (var br = new SolidBrush(bg)) g.FillPath(br, path);
+                using (var pen = new Pen(border, 1f)) g.DrawPath(pen, path);
+            }
+
+            float cx = rect.X + rect.Width / 2f;
+            float cy = rect.Y + rect.Height / 2f;
+            float d = Math.Min(2.7f * s, rect.Width * 0.2f);
+            Color iconColor = hovered ? Color.White : Color.FromArgb(195, 203, 213, 225);
+            using (var pen = new Pen(iconColor, Math.Max(1.05f, 1.2f * s)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, cx - d, cy - d, cx + d, cy + d);
+                g.DrawLine(pen, cx + d, cy - d, cx - d, cy + d);
+            }
+        }
+
+        private static RectangleF MeasureAndDrawActionPill(
+            Graphics g, string text, float anchorX, float y, Font font,
+            Color textColor, Color bgColor, Color borderColor, float s, bool alignRight)
+        {
+            using (var sf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            {
+                sf.FormatFlags |= StringFormatFlags.NoWrap;
+                sf.Alignment = StringAlignment.Near;
+                sf.LineAlignment = StringAlignment.Center;
+
+                var sz = g.MeasureString(text, font, PointF.Empty, sf);
+                float padX = 6.5f * s;
+                float padY = 2.5f * s;
+                float pw = (float)Math.Ceiling(sz.Width) + padX * 2f;
+                float ph = (float)Math.Ceiling(sz.Height) + padY * 2f;
+                float px = alignRight ? anchorX - pw : anchorX;
+                var rect = new RectangleF(px, y, pw, ph);
+                using (var path = RoundRect(rect, Math.Min(ph / 2f, 5f * s)))
+                {
+                    using (var bg = new SolidBrush(bgColor)) g.FillPath(bg, path);
+                    using (var pen = new Pen(borderColor, 1f)) g.DrawPath(pen, path);
+                }
+
+                sf.Alignment = StringAlignment.Center;
+                using (var br = new SolidBrush(textColor))
+                {
+                    g.DrawString(text, font, br, rect, sf);
+                }
+                return rect;
             }
         }
 

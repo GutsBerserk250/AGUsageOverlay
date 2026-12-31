@@ -50,11 +50,13 @@ namespace AgUsage.Core
         private DateTime _lastQuotaAttemptUtc = DateTime.MinValue;
         private QuotaSnapshot _latestQuota = new QuotaSnapshot();
         private TokenReport _latestTokens = new TokenReport();
+        private ActivityReport _rawActivity = new ActivityReport();
         private ActivityReport _latestActivity = new ActivityReport();
         private UpdateInfo _latestUpdates = new UpdateInfo();
         private UsageState _current = new UsageState();
 
         public event Action<UsageState> StateChanged;
+        public event Action DismissedProjectsChanged;
 
         public UsageState Current
         {
@@ -158,6 +160,7 @@ namespace AgUsage.Core
             bool rootsChanged;
             bool modeChanged;
             bool agyPathChanged;
+            bool dismissedChanged;
             bool started;
             Timer quotaTimer = null;
             Timer pollTimer = null;
@@ -171,15 +174,26 @@ namespace AgUsage.Core
 
                 var old = _settings;
                 var next = CloneSettings(s);
+                next.DismissedCompletedProjects = ProjectDismissalFilter.Prune(next.DismissedCompletedProjects, DateTime.UtcNow);
 
                 intervalChanged = old.QuotaRefreshSeconds != next.QuotaRefreshSeconds;
                 pollChanged = old.RealtimePollSeconds != next.RealtimePollSeconds;
                 rootsChanged = !ListEquals(old.ExtraHistoryRoots, next.ExtraHistoryRoots);
                 modeChanged = old.WeekMode != next.WeekMode;
                 agyPathChanged = !string.Equals(old.AgyPath ?? "", next.AgyPath ?? "", StringComparison.Ordinal);
+                dismissedChanged = !ProjectDismissalFilter.DictionaryEquals(old.DismissedCompletedProjects, next.DismissedCompletedProjects);
 
                 _settings = next;
                 started = _started;
+
+                if (dismissedChanged)
+                {
+                    List<string> autoReappeared;
+                    var filtered = ProjectDismissalFilter.ApplyFilter(_rawActivity, _settings.DismissedCompletedProjects, out autoReappeared);
+                    RemoveReappearedLocked(autoReappeared);
+                    _latestActivity = filtered;
+                    _lastActivityFingerprint = BuildActivityFingerprint(filtered);
+                }
 
                 if (intervalChanged && _quotaTimer != null)
                 {
@@ -207,11 +221,144 @@ namespace AgUsage.Core
             if (rootsChanged && started)
                 RebuildWatchers();
 
+            if (dismissedChanged)
+                PublishState();
+
             if (rootsChanged || modeChanged)
                 TriggerTokenAndActivityRescan(userInitiated: true);
 
             if (agyPathChanged)
                 TriggerQuotaRefresh(force: true);
+        }
+
+        public Dictionary<string, DismissedProjectEntry> GetDismissedProjectsSnapshot()
+        {
+            lock (_stateLock)
+            {
+                return ProjectDismissalFilter.Clone(_settings.DismissedCompletedProjects);
+            }
+        }
+
+        public bool DismissProject(string sessionId)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(sessionId))
+                return false;
+
+            DateTime nowUtc = DateTime.UtcNow;
+            bool changed = false;
+            lock (_stateLock)
+            {
+                ProjectActivity target = FindCompletedProjectLocked(sessionId);
+                if (target == null)
+                    return false;
+
+                if (_settings.DismissedCompletedProjects == null)
+                    _settings.DismissedCompletedProjects = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+
+                _settings.DismissedCompletedProjects[target.SessionId] = ProjectDismissalFilter.CreateEntry(target, nowUtc);
+                _settings.DismissedCompletedProjects = ProjectDismissalFilter.Prune(_settings.DismissedCompletedProjects, nowUtc);
+
+                List<string> unused;
+                var filtered = ProjectDismissalFilter.ApplyFilter(_rawActivity, _settings.DismissedCompletedProjects, out unused);
+                _latestActivity = filtered;
+                _lastActivityFingerprint = BuildActivityFingerprint(filtered);
+                changed = true;
+            }
+
+            if (changed)
+            {
+                PublishState();
+                RaiseDismissedProjectsChanged();
+            }
+            return changed;
+        }
+
+        public int DismissAllCompleted()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return 0;
+
+            DateTime nowUtc = DateTime.UtcNow;
+            int dismissedCount = 0;
+            lock (_stateLock)
+            {
+                var source = (_rawActivity != null && _rawActivity.Projects != null)
+                    ? _rawActivity.Projects
+                    : (_latestActivity != null ? _latestActivity.Projects : null);
+                if (source == null || source.Count == 0)
+                    return 0;
+
+                if (_settings.DismissedCompletedProjects == null)
+                    _settings.DismissedCompletedProjects = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < source.Count; i++)
+                {
+                    var p = source[i];
+                    if (p == null || p.Status != ProjectActivityStatus.Completed || string.IsNullOrWhiteSpace(p.SessionId))
+                        continue;
+
+                    _settings.DismissedCompletedProjects[p.SessionId] = ProjectDismissalFilter.CreateEntry(p, nowUtc);
+                    dismissedCount++;
+                }
+
+                if (dismissedCount == 0)
+                    return 0;
+
+                _settings.DismissedCompletedProjects = ProjectDismissalFilter.Prune(_settings.DismissedCompletedProjects, nowUtc);
+                List<string> unused;
+                var filtered = ProjectDismissalFilter.ApplyFilter(_rawActivity, _settings.DismissedCompletedProjects, out unused);
+                _latestActivity = filtered;
+                _lastActivityFingerprint = BuildActivityFingerprint(filtered);
+            }
+
+            PublishState();
+            RaiseDismissedProjectsChanged();
+            return dismissedCount;
+        }
+
+        private ProjectActivity FindCompletedProjectLocked(string sessionId)
+        {
+            var source = (_rawActivity != null && _rawActivity.Projects != null)
+                ? _rawActivity.Projects
+                : (_latestActivity != null ? _latestActivity.Projects : null);
+            if (source == null)
+                return null;
+
+            for (int i = 0; i < source.Count; i++)
+            {
+                var p = source[i];
+                if (p != null &&
+                    p.Status == ProjectActivityStatus.Completed &&
+                    string.Equals(p.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        private bool RemoveReappearedLocked(List<string> keysToRemove)
+        {
+            if (keysToRemove == null || keysToRemove.Count == 0 || _settings.DismissedCompletedProjects == null)
+                return false;
+            bool removed = false;
+            for (int i = 0; i < keysToRemove.Count; i++)
+            {
+                if (_settings.DismissedCompletedProjects.Remove(keysToRemove[i]))
+                    removed = true;
+            }
+            return removed;
+        }
+
+        private void RaiseDismissedProjectsChanged()
+        {
+            Action handler;
+            lock (_stateLock)
+                handler = DismissedProjectsChanged;
+            if (handler != null)
+            {
+                try { handler(); } catch { }
+            }
         }
 
         public void SetUpdateInfo(UpdateInfo info)
@@ -382,17 +529,32 @@ namespace AgUsage.Core
                         DateTime startUtc = WeekWindow.StartUtc(mode, nowUtc, weeklyResetUtc);
                         TokenReport report = _scanner.Scan(startUtc, nowUtc, mode, extraRoots);
                         var sessionStats = _scanner.GetSessionStats();
-                        ActivityReport activity = _activityScanner.Scan(nowUtc, extraRoots, sessionStats);
+                        ActivityReport rawActivity = _activityScanner.Scan(nowUtc, extraRoots, sessionStats);
 
-                        string actFp = BuildActivityFingerprint(activity);
                         bool dataChanged;
+                        bool dismissedUpdated = false;
                         lock (_stateLock)
                         {
                             bool tokensDelta = _lastObservedTotalTokens >= 0 && report.TotalTokens > _lastObservedTotalTokens;
                             if (tokensDelta)
                                 shouldReactiveQuotaRefresh = true;
 
+                            _rawActivity = rawActivity;
+                            List<string> keysToRemove;
+                            ActivityReport activity = ProjectDismissalFilter.ApplyFilter(
+                                rawActivity,
+                                _settings.DismissedCompletedProjects,
+                                out keysToRemove);
+                            if (RemoveReappearedLocked(keysToRemove))
+                            {
+                                _settings.DismissedCompletedProjects = ProjectDismissalFilter.Prune(_settings.DismissedCompletedProjects, nowUtc);
+                                dismissedUpdated = true;
+                            }
+
+                            string actFp = BuildActivityFingerprint(activity);
+
                             dataChanged = userInitiated
+                                          || dismissedUpdated
                                           || !_hasCompletedFirstScan
                                           || report.TotalTokens != _latestTokens.TotalTokens
                                           || report.TodayTokens != _latestTokens.TodayTokens
@@ -411,6 +573,8 @@ namespace AgUsage.Core
 
                         if (dataChanged)
                             PublishState();
+                        if (dismissedUpdated)
+                            RaiseDismissedProjectsChanged();
                     }
                     while (Interlocked.CompareExchange(ref _tokenPending, 0, 0) != 0 && _disposed == 0);
                 }
@@ -774,6 +938,7 @@ namespace AgUsage.Core
                 ExtraHistoryRoots = s.ExtraHistoryRoots != null ? new List<string>(s.ExtraHistoryRoots) : new List<string>(),
                 ShowTokenBreakdown = s.ShowTokenBreakdown,
                 Compact = s.Compact,
+                DismissedCompletedProjects = ProjectDismissalFilter.Clone(s.DismissedCompletedProjects),
             };
         }
 

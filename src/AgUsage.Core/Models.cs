@@ -406,6 +406,257 @@ namespace AgUsage.Core
         public DateTime ScannedUtc { get; set; }
     }
 
+    /// <summary>Persisted marker for a completed project session dismissed by the user.</summary>
+    public sealed class DismissedProjectEntry
+    {
+        public DateTime DismissedAtUtc { get; set; }
+        public DateTime LastActivityUtc { get; set; }
+        public int CompletedSteps { get; set; }
+        public int TotalSteps { get; set; }
+        public int StepCount { get; set; }
+    }
+
+    /// <summary>
+    /// Smart dismissal filter for completed projects (net48 + net8.0):
+    /// hides dismissed completed sessions until they return to Running/Waiting or show real progress,
+    /// and prunes entries older than 24 h or beyond the 50 most recent.
+    /// </summary>
+    public static class ProjectDismissalFilter
+    {
+        public const int MaxEntries = 50;
+        public const int MaxAgeHours = 24;
+
+        public static DismissedProjectEntry CreateEntry(ProjectActivity project, DateTime dismissedAtUtc)
+        {
+            if (project == null)
+                return null;
+            return new DismissedProjectEntry
+            {
+                DismissedAtUtc = EnsureUtc(dismissedAtUtc),
+                LastActivityUtc = EnsureUtc(project.LastActivityUtc),
+                CompletedSteps = Math.Max(0, project.CompletedSteps),
+                TotalSteps = Math.Max(0, project.TotalSteps),
+                StepCount = Math.Max(0, project.StepCount),
+            };
+        }
+
+        public static bool ShouldReappear(ProjectActivity project, DismissedProjectEntry entry)
+        {
+            if (project == null || entry == null)
+                return false;
+
+            if (project.Status == ProjectActivityStatus.Running ||
+                project.Status == ProjectActivityStatus.Waiting)
+            {
+                return true;
+            }
+
+            if (project.CompletedSteps != entry.CompletedSteps ||
+                project.TotalSteps != entry.TotalSteps)
+            {
+                return true;
+            }
+
+            if (entry.StepCount > 0 && project.StepCount != entry.StepCount)
+                return true;
+
+            DateTime projUtc = EnsureUtc(project.LastActivityUtc);
+            DateTime entryUtc = EnsureUtc(entry.LastActivityUtc);
+            if (projUtc > entryUtc)
+                return true;
+
+            DateTime dismissedUtc = EnsureUtc(entry.DismissedAtUtc);
+            if (dismissedUtc != default(DateTime) && projUtc > dismissedUtc)
+                return true;
+
+            return false;
+        }
+
+        public static ActivityReport ApplyFilter(
+            ActivityReport raw,
+            IDictionary<string, DismissedProjectEntry> dismissed,
+            out List<string> keysToRemove)
+        {
+            keysToRemove = null;
+            if (raw == null)
+                return new ActivityReport();
+
+            if (raw.Projects == null || raw.Projects.Count == 0 || dismissed == null || dismissed.Count == 0)
+            {
+                return raw;
+            }
+
+            var filtered = new List<ProjectActivity>(raw.Projects.Count);
+            int runningCount = 0;
+            bool anyFilteredOut = false;
+
+            for (int i = 0; i < raw.Projects.Count; i++)
+            {
+                var p = raw.Projects[i];
+                if (p == null)
+                {
+                    anyFilteredOut = true;
+                    continue;
+                }
+
+                DismissedProjectEntry entry;
+                if (!string.IsNullOrWhiteSpace(p.SessionId) && dismissed.TryGetValue(p.SessionId, out entry) && entry != null)
+                {
+                    if (ShouldReappear(p, entry))
+                    {
+                        if (keysToRemove == null)
+                            keysToRemove = new List<string>();
+                        keysToRemove.Add(p.SessionId);
+                        filtered.Add(p);
+                        if (p.IsRunning) runningCount++;
+                    }
+                    else
+                    {
+                        anyFilteredOut = true;
+                    }
+                }
+                else
+                {
+                    filtered.Add(p);
+                    if (p.IsRunning) runningCount++;
+                }
+            }
+
+            if (!anyFilteredOut && runningCount == raw.RunningCount)
+                return raw;
+
+            return new ActivityReport
+            {
+                Projects = filtered,
+                RunningCount = runningCount,
+                ScannedUtc = raw.ScannedUtc,
+            };
+        }
+
+        public static int CountCompleted(ActivityReport activity)
+        {
+            if (activity == null || activity.Projects == null)
+                return 0;
+            int count = 0;
+            for (int i = 0; i < activity.Projects.Count; i++)
+            {
+                var p = activity.Projects[i];
+                if (p != null && p.Status == ProjectActivityStatus.Completed)
+                    count++;
+            }
+            return count;
+        }
+
+        public static Dictionary<string, DismissedProjectEntry> Prune(
+            IDictionary<string, DismissedProjectEntry> source,
+            DateTime nowUtc)
+        {
+            var result = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+            if (source == null || source.Count == 0)
+                return result;
+
+            DateTime now = EnsureUtc(nowUtc);
+            TimeSpan maxAge = TimeSpan.FromHours(MaxAgeHours);
+            var valid = new List<KeyValuePair<string, DismissedProjectEntry>>(source.Count);
+
+            foreach (var kv in source)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null)
+                    continue;
+
+                string key = kv.Key.Trim();
+                DateTime dismissedUtc = EnsureUtc(kv.Value.DismissedAtUtc);
+                if (dismissedUtc == default(DateTime))
+                    continue;
+                if (now - dismissedUtc > maxAge)
+                    continue;
+
+                var copy = new DismissedProjectEntry
+                {
+                    DismissedAtUtc = dismissedUtc,
+                    LastActivityUtc = EnsureUtc(kv.Value.LastActivityUtc),
+                    CompletedSteps = Math.Max(0, kv.Value.CompletedSteps),
+                    TotalSteps = Math.Max(0, kv.Value.TotalSteps),
+                    StepCount = Math.Max(0, kv.Value.StepCount),
+                };
+                valid.Add(new KeyValuePair<string, DismissedProjectEntry>(key, copy));
+            }
+
+            if (valid.Count > MaxEntries)
+            {
+                valid.Sort((a, b) =>
+                {
+                    int c = b.Value.DismissedAtUtc.CompareTo(a.Value.DismissedAtUtc);
+                    if (c != 0) return c;
+                    c = b.Value.LastActivityUtc.CompareTo(a.Value.LastActivityUtc);
+                    if (c != 0) return c;
+                    return string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+                });
+            }
+
+            int limit = Math.Min(valid.Count, MaxEntries);
+            for (int i = 0; i < limit; i++)
+            {
+                result[valid[i].Key] = valid[i].Value;
+            }
+            return result;
+        }
+
+        public static Dictionary<string, DismissedProjectEntry> Clone(IDictionary<string, DismissedProjectEntry> source)
+        {
+            var copy = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+            if (source == null)
+                return copy;
+            foreach (var kv in source)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null)
+                    continue;
+                copy[kv.Key.Trim()] = new DismissedProjectEntry
+                {
+                    DismissedAtUtc = EnsureUtc(kv.Value.DismissedAtUtc),
+                    LastActivityUtc = EnsureUtc(kv.Value.LastActivityUtc),
+                    CompletedSteps = Math.Max(0, kv.Value.CompletedSteps),
+                    TotalSteps = Math.Max(0, kv.Value.TotalSteps),
+                    StepCount = Math.Max(0, kv.Value.StepCount),
+                };
+            }
+            return copy;
+        }
+
+        public static bool DictionaryEquals(
+            IDictionary<string, DismissedProjectEntry> a,
+            IDictionary<string, DismissedProjectEntry> b)
+        {
+            int ca = a != null ? a.Count : 0;
+            int cb = b != null ? b.Count : 0;
+            if (ca != cb) return false;
+            if (ca == 0) return true;
+
+            foreach (var kv in a)
+            {
+                DismissedProjectEntry other;
+                if (!b.TryGetValue(kv.Key, out other) || other == null || kv.Value == null)
+                    return false;
+                if (EnsureUtc(kv.Value.DismissedAtUtc) != EnsureUtc(other.DismissedAtUtc)
+                    || EnsureUtc(kv.Value.LastActivityUtc) != EnsureUtc(other.LastActivityUtc)
+                    || kv.Value.CompletedSteps != other.CompletedSteps
+                    || kv.Value.TotalSteps != other.TotalSteps
+                    || kv.Value.StepCount != other.StepCount)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static DateTime EnsureUtc(DateTime dt)
+        {
+            if (dt == default(DateTime))
+                return default(DateTime);
+            return dt.Kind == DateTimeKind.Utc ? dt : dt.ToUniversalTime();
+        }
+    }
+
     public sealed class UpdateInfo
     {
         public bool OverlayUpdateAvailable { get; set; }
@@ -526,5 +777,7 @@ namespace AgUsage.Core
         /// <summary>Show input/output/reasoning/cache split under each model row.</summary>
         public bool ShowTokenBreakdown { get; set; } = true;
         public bool Compact { get; set; } = false;
+        /// <summary>Completed project sessions dismissed by the user (max 50 entries, pruned after 24 h).</summary>
+        public Dictionary<string, DismissedProjectEntry> DismissedCompletedProjects { get; set; } = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
     }
 }

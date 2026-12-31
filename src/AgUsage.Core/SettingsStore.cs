@@ -52,6 +52,7 @@ namespace AgUsage.Core
                 s.AgyPath = ReadString(dict, "AgyPath", defaults.AgyPath) ?? "";
                 s.ShowTokenBreakdown = ReadBool(dict, "ShowTokenBreakdown", defaults.ShowTokenBreakdown);
                 s.Compact = ReadBool(dict, "Compact", defaults.Compact);
+                s.DismissedCompletedProjects = ReadDismissedProjects(dict, DateTime.UtcNow);
 
                 object rootsObj;
                 if (dict.TryGetValue("ExtraHistoryRoots", out rootsObj) && rootsObj is List<object>)
@@ -87,6 +88,20 @@ namespace AgUsage.Core
             {
                 Directory.CreateDirectory(Dir);
                 int clampedWidth = s.OverlayWidth <= 0 ? 0 : ClampInt(s.OverlayWidth, 260, 680);
+                var prunedDismissed = ProjectDismissalFilter.Prune(s.DismissedCompletedProjects, DateTime.UtcNow);
+                var dismissedJson = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in prunedDismissed)
+                {
+                    dismissedJson[kv.Key] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "DismissedAtUtc", kv.Value.DismissedAtUtc.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) },
+                        { "LastActivityUtc", kv.Value.LastActivityUtc == default(DateTime) ? "" : kv.Value.LastActivityUtc.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) },
+                        { "CompletedSteps", kv.Value.CompletedSteps },
+                        { "TotalSteps", kv.Value.TotalSteps },
+                        { "StepCount", kv.Value.StepCount },
+                    };
+                }
+
                 var dict = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "QuotaRefreshSeconds", ClampInt(s.QuotaRefreshSeconds, 15, 3600) },
@@ -112,6 +127,7 @@ namespace AgUsage.Core
                     { "ExtraHistoryRoots", s.ExtraHistoryRoots ?? new List<string>() },
                     { "ShowTokenBreakdown", s.ShowTokenBreakdown },
                     { "Compact", s.Compact },
+                    { "DismissedCompletedProjects", dismissedJson },
                 };
 
                 string json = Json.Serialize(dict);
@@ -221,6 +237,52 @@ namespace AgUsage.Core
                     return parsed;
             }
             return fallback;
+        }
+
+        private static Dictionary<string, DismissedProjectEntry> ReadDismissedProjects(Dictionary<string, object> dict, DateTime nowUtc)
+        {
+            var raw = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+            object obj;
+            if (!dict.TryGetValue("DismissedCompletedProjects", out obj) || !(obj is Dictionary<string, object>))
+                return raw;
+
+            var entries = (Dictionary<string, object>)obj;
+            foreach (var kv in entries)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                    continue;
+                var ed = kv.Value as Dictionary<string, object>;
+                if (ed == null)
+                    continue;
+
+                DateTime dismissedAt = ReadUtcDateTime(ed, "DismissedAtUtc");
+                if (dismissedAt == default(DateTime))
+                    continue;
+
+                raw[kv.Key.Trim()] = new DismissedProjectEntry
+                {
+                    DismissedAtUtc = dismissedAt,
+                    LastActivityUtc = ReadUtcDateTime(ed, "LastActivityUtc"),
+                    CompletedSteps = Math.Max(0, ReadInt(ed, "CompletedSteps", 0)),
+                    TotalSteps = Math.Max(0, ReadInt(ed, "TotalSteps", 0)),
+                    StepCount = Math.Max(0, ReadInt(ed, "StepCount", 0)),
+                };
+            }
+
+            return ProjectDismissalFilter.Prune(raw, nowUtc);
+        }
+
+        private static DateTime ReadUtcDateTime(Dictionary<string, object> dict, string key)
+        {
+            string s = ReadString(dict, key, null);
+            if (string.IsNullOrWhiteSpace(s))
+                return default(DateTime);
+            DateTime dt;
+            if (DateTime.TryParse(s.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out dt))
+            {
+                return dt.Kind == DateTimeKind.Utc ? dt : dt.ToUniversalTime();
+            }
+            return default(DateTime);
         }
     }
 }

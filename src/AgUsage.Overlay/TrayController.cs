@@ -28,9 +28,12 @@ namespace AgUsage.Overlay
         private readonly Action _onResetLayout;
         private readonly Action _onSettingsChanged;
         private readonly Action _onExit;
+        private readonly Action _onClearCompleted;
+        private readonly Func<int> _getCompletedCount;
 
         private ToolStripMenuItem _toggleItem;
         private ToolStripMenuItem _minimizeItem;
+        private ToolStripMenuItem _clearCompletedItem;
         private ToolStripMenuItem _swallowItem;
         private ToolStripMenuItem _clickThroughItem;
         private ToolStripMenuItem _breakdownItem;
@@ -65,7 +68,9 @@ namespace AgUsage.Overlay
             Action<bool> onDialogSuspendTopMost,
             Action onResetLayout,
             Action onSettingsChanged,
-            Action onExit)
+            Action onExit,
+            Action onClearCompleted = null,
+            Func<int> getCompletedCount = null)
         {
             _settings = settings ?? new AppSettings();
             _isOverlayVisible = isOverlayVisible;
@@ -82,6 +87,8 @@ namespace AgUsage.Overlay
             _onResetLayout = onResetLayout;
             _onSettingsChanged = onSettingsChanged;
             _onExit = onExit;
+            _onClearCompleted = onClearCompleted;
+            _getCompletedCount = getCompletedCount;
 
             _icon = LoadEmbeddedIcon();
             _menu = BuildMenu();
@@ -201,6 +208,11 @@ namespace AgUsage.Overlay
             string hk = OverlayRenderer.HotkeyDisplayLabel(_settings.Hotkey);
             _toggleItem.Text = (visible ? "Ocultar" : "Mostrar") + " (" + hk + ")";
             _minimizeItem.Text = _settings.Minimized ? "Restaurar tamaño completo" : "Minimizar (mini-barra)";
+            if (_clearCompletedItem != null)
+            {
+                int completedCount = _getCompletedCount != null ? _getCompletedCount() : 0;
+                _clearCompletedItem.Enabled = completedCount > 0;
+            }
 
             _swallowItem.Checked = _settings.SwallowHotkey;
             _clickThroughItem.Checked = _settings.ClickThrough;
@@ -309,6 +321,8 @@ namespace AgUsage.Overlay
             menu.Items.Add(_minimizeItem);
 
             menu.Items.Add(new ToolStripMenuItem("Actualizar ahora", null, (_, __) => _onRefreshNow?.Invoke()));
+            _clearCompletedItem = new ToolStripMenuItem("Limpiar finalizados", null, (_, __) => _onClearCompleted?.Invoke());
+            menu.Items.Add(_clearCompletedItem);
             menu.Items.Add(new ToolStripSeparator());
 
             // Actualización en vivo (tokens + proyectos)

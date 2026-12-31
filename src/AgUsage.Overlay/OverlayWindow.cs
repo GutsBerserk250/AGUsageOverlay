@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -27,6 +28,8 @@ namespace AgUsage.Overlay
         private readonly Action _onToggleMinimize;
         private readonly Action _onHideRequested;
         private readonly Action _onUpdateBannerClicked;
+        private readonly Action _onClearCompletedClicked;
+        private readonly Action<string> _onDismissProjectClicked;
         private readonly Func<bool> _isTopMostSuspensionAllowed;
         private readonly int _showExistingMessage;
         private readonly Action _onShowExistingRequested;
@@ -48,8 +51,11 @@ namespace AgUsage.Overlay
         private Rectangle _closeRect;
         private Rectangle _updateBannerRect;
         private Rectangle _resizeGripRect;
+        private Rectangle _clearCompletedRect;
+        private List<DismissProjectHit> _dismissProjectHits = new List<DismissProjectHit>();
 
         private OverlayHoverTarget _hover = OverlayHoverTarget.None;
+        private string _hoveredDismissSessionId;
         private bool _hasPositioned;
         private bool _dragging;
         private ResizeEdge _resizing = ResizeEdge.None;
@@ -75,7 +81,9 @@ namespace AgUsage.Overlay
             Action onToggleMinimize,
             Action onHideRequested,
             Action onUpdateBannerClicked,
-            Func<bool> isTopMostSuspensionAllowed = null)
+            Func<bool> isTopMostSuspensionAllowed = null,
+            Action onClearCompletedClicked = null,
+            Action<string> onDismissProjectClicked = null)
         {
             _settings = settings ?? new AppSettings();
             _showExistingMessage = showExistingMessage;
@@ -85,6 +93,8 @@ namespace AgUsage.Overlay
             _onToggleMinimize = onToggleMinimize;
             _onHideRequested = onHideRequested;
             _onUpdateBannerClicked = onUpdateBannerClicked;
+            _onClearCompletedClicked = onClearCompletedClicked;
+            _onDismissProjectClicked = onDismissProjectClicked;
             _isTopMostSuspensionAllowed = isTopMostSuspensionAllowed;
             _ownPid = unchecked((uint)Process.GetCurrentProcess().Id);
 
@@ -104,6 +114,7 @@ namespace AgUsage.Overlay
                 {
                     RenderNow(commitLatestState: true);
                 }
+                UpdateTickTimerInterval();
             };
 
             _animTimer = new Timer { Interval = MinimizedIndicator.AnimIntervalMs };
@@ -348,6 +359,68 @@ namespace AgUsage.Overlay
             }
         }
 
+        public void SetStateImmediate(UsageState state)
+        {
+            _state = state ?? new UsageState();
+            _lastCriticalSignature = BuildCriticalStateSignature(_state);
+            _dirty = true;
+            UpdateAnimTimer();
+
+            if (!Visible || _dragging || _resizing != ResizeEdge.None)
+                return;
+
+            RenderNow(commitLatestState: true);
+        }
+
+        private void UpdateTickTimerInterval()
+        {
+            if (_timersDisposed || _tickTimer == null)
+                return;
+            int target = NeedsSecondLevelRelativeTick(_renderedState ?? _state, DateTime.UtcNow) ? 1000 : 15000;
+            if (_tickTimer.Interval != target)
+                _tickTimer.Interval = target;
+        }
+
+        private bool NeedsSecondLevelRelativeTick(UsageState state, DateTime nowUtc)
+        {
+            if (state == null || _settings.Minimized || !Visible || _animTimer.Enabled)
+                return false;
+
+            if (!state.QuotaRefreshing && state.UpdatedUtc != default(DateTime))
+            {
+                double freshnessAge = (nowUtc - state.UpdatedUtc).TotalSeconds;
+                if (freshnessAge >= 13.5 && freshnessAge < 60.0)
+                    return true;
+            }
+
+            if (_settings.ShowProjectActivity && state.Activity != null && state.Activity.Projects != null)
+            {
+                int checkedCards = 0;
+                for (int i = 0; i < state.Activity.Projects.Count && checkedCards < 2; i++)
+                {
+                    var p = state.Activity.Projects[i];
+                    if (p == null) continue;
+                    bool eligible = p.IsRunning
+                                    || p.Status == ProjectActivityStatus.Waiting
+                                    || p.Status == ProjectActivityStatus.Completed
+                                    || p.Status == ProjectActivityStatus.Recent;
+                    if (!eligible) continue;
+                    checkedCards++;
+
+                    bool showsRelative = (p.Status == ProjectActivityStatus.Completed && p.TotalSteps == 0)
+                                         || p.Status == ProjectActivityStatus.Recent;
+                    if (showsRelative && p.LastActivityUtc != default(DateTime))
+                    {
+                        double age = (nowUtc - p.LastActivityUtc).TotalSeconds;
+                        if (age >= 0.0 && age < 60.0)
+                            return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
         private static string BuildCriticalStateSignature(UsageState state)
         {
             if (state == null)
@@ -357,6 +430,8 @@ namespace AgUsage.Overlay
             sb.Append((int)MinimizedIndicator.ResolveState(state));
             sb.Append('|');
             sb.Append(state.Activity != null ? state.Activity.RunningCount : 0);
+            sb.Append('|');
+            sb.Append(ProjectDismissalFilter.CountCompleted(state.Activity));
             sb.Append('|');
             sb.Append(state.QuotaRefreshing ? '1' : '0');
             sb.Append('|');
@@ -567,9 +642,10 @@ namespace AgUsage.Overlay
                 _resizing = ResizeEdge.None;
                 Capture = false;
             }
-            if (_hover != OverlayHoverTarget.None)
+            if (_hover != OverlayHoverTarget.None || _hoveredDismissSessionId != null)
             {
                 _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
             }
             Cursor = Cursors.Default;
         }
@@ -646,7 +722,7 @@ namespace AgUsage.Overlay
             try
             {
                 var stateToDraw = _renderedState ?? _state;
-                result = OverlayRenderer.RenderWithLayout(stateToDraw, _settings, DateTime.UtcNow, _dpiScale, _hover);
+                result = OverlayRenderer.RenderWithLayout(stateToDraw, _settings, DateTime.UtcNow, _dpiScale, _hover, _hoveredDismissSessionId);
                 var bmp = result.Bitmap;
                 bool sizeChanged = _currentSize != bmp.Size;
                 _currentSize = bmp.Size;
@@ -655,6 +731,8 @@ namespace AgUsage.Overlay
                 _closeRect = result.CloseRect;
                 _updateBannerRect = result.UpdateBannerRect;
                 _resizeGripRect = result.ResizeGripRect;
+                _clearCompletedRect = result.ClearCompletedRect;
+                _dismissProjectHits = result.DismissProjectHits ?? new List<DismissProjectHit>();
                 if (commitLatestState || ReferenceEquals(_renderedState, _state))
                     _dirty = false;
 
@@ -671,6 +749,7 @@ namespace AgUsage.Overlay
 
                 PushLayeredBitmap(bmp, pos, _settings.OpacityPercent);
                 EnsureTopMost(force: false);
+                UpdateTickTimerInterval();
             }
             finally
             {
@@ -792,21 +871,47 @@ namespace AgUsage.Overlay
 
         private OverlayHoverTarget HitTestControl(Point clientPt)
         {
+            string unused;
+            return HitTestControl(clientPt, out unused);
+        }
+
+        private OverlayHoverTarget HitTestControl(Point clientPt, out string dismissSessionId)
+        {
+            dismissSessionId = null;
             if (_settings.ClickThrough) return OverlayHoverTarget.None;
             if (_minimizeRect.Contains(clientPt)) return OverlayHoverTarget.Minimize;
             if (_closeRect.Contains(clientPt)) return OverlayHoverTarget.Close;
-            if (!_settings.Minimized && !_updateBannerRect.IsEmpty && _updateBannerRect.Contains(clientPt))
-                return OverlayHoverTarget.UpdateBanner;
+            if (!_settings.Minimized)
+            {
+                if (!_updateBannerRect.IsEmpty && _updateBannerRect.Contains(clientPt))
+                    return OverlayHoverTarget.UpdateBanner;
+                if (!_clearCompletedRect.IsEmpty && _clearCompletedRect.Contains(clientPt))
+                    return OverlayHoverTarget.ClearCompleted;
+                if (_dismissProjectHits != null)
+                {
+                    for (int i = 0; i < _dismissProjectHits.Count; i++)
+                    {
+                        var item = _dismissProjectHits[i];
+                        if (item != null && !item.Rect.IsEmpty && item.Rect.Contains(clientPt))
+                        {
+                            dismissSessionId = item.SessionId;
+                            return OverlayHoverTarget.DismissProject;
+                        }
+                    }
+                }
+            }
             return OverlayHoverTarget.None;
         }
 
         private void UpdateHoverAndCursor(Point clientPt)
         {
-            var newHover = HitTestControl(clientPt);
-            if (newHover != _hover)
+            string newDismissId;
+            var newHover = HitTestControl(clientPt, out newDismissId);
+            if (newHover != _hover || !string.Equals(newDismissId, _hoveredDismissSessionId, StringComparison.OrdinalIgnoreCase))
             {
                 _hover = newHover;
-                if (Visible) RenderNow();
+                _hoveredDismissSessionId = newDismissId;
+                if (Visible) RenderNow(commitLatestState: false);
             }
 
             if (newHover != OverlayHoverTarget.None)
@@ -839,24 +944,42 @@ namespace AgUsage.Overlay
 
             if (e.Button != MouseButtons.Left) return;
 
-            // Interactive buttons first
-            var ctrl = HitTestControl(e.Location);
+            // Interactive buttons first (before header double-click, resize, and drag)
+            string dismissSessionId;
+            var ctrl = HitTestControl(e.Location, out dismissSessionId);
             if (ctrl == OverlayHoverTarget.Minimize)
             {
                 _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
                 _onToggleMinimize?.Invoke();
                 return;
             }
             if (ctrl == OverlayHoverTarget.Close)
             {
                 _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
                 _onHideRequested?.Invoke();
                 return;
             }
             if (ctrl == OverlayHoverTarget.UpdateBanner)
             {
                 _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
                 _onUpdateBannerClicked?.Invoke();
+                return;
+            }
+            if (ctrl == OverlayHoverTarget.ClearCompleted)
+            {
+                _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
+                _onClearCompletedClicked?.Invoke();
+                return;
+            }
+            if (ctrl == OverlayHoverTarget.DismissProject)
+            {
+                _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
+                _onDismissProjectClicked?.Invoke(dismissSessionId);
                 return;
             }
 
@@ -1013,10 +1136,11 @@ namespace AgUsage.Overlay
             if (!_dragging && _resizing == ResizeEdge.None)
             {
                 Cursor = Cursors.Default;
-                if (_hover != OverlayHoverTarget.None)
+                if (_hover != OverlayHoverTarget.None || _hoveredDismissSessionId != null)
                 {
                     _hover = OverlayHoverTarget.None;
-                    if (Visible) RenderNow();
+                    _hoveredDismissSessionId = null;
+                    if (Visible) RenderNow(commitLatestState: false);
                 }
             }
         }
