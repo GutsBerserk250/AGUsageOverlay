@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AgUsage.Core;
@@ -9,14 +10,27 @@ namespace AgUsage.Tests
 {
     public class ProviderAndEngineTests
     {
+        private static readonly bool IsWindows = Path.DirectorySeparatorChar == '\\';
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
         private static string CreateScript(TempDir tmp, string name, string body)
         {
-            string path = Path.Combine(tmp.Path, name);
-            File.WriteAllText(path, "#!/bin/sh\n" + body + "\n");
-            // chmod +x
-            var proc = System.Diagnostics.Process.Start("/bin/chmod", "+x \"" + path + "\"");
-            proc.WaitForExit();
-            return path;
+            if (IsWindows)
+            {
+                string path = Path.Combine(tmp.Path, name + ".cmd");
+                File.WriteAllText(path, "@echo off\r\n" + body + "\r\n", Utf8NoBom);
+                return path;
+            }
+            else
+            {
+                string path = Path.Combine(tmp.Path, name);
+                File.WriteAllText(path, "#!/bin/sh\n" + body + "\n", Utf8NoBom);
+                using (var proc = System.Diagnostics.Process.Start("/bin/chmod", "+x \"" + path + "\""))
+                {
+                    proc.WaitForExit();
+                }
+                return path;
+            }
         }
 
         [Fact]
@@ -24,12 +38,37 @@ namespace AgUsage.Tests
         {
             using (var tmp = new TempDir())
             {
-                string script = CreateScript(tmp, "agy-ok",
-                    "if [ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" != \"true\" ]; then echo 'missing guard' >&2; exit 9; fi\n" +
-                    "if [ \"$1\" != \"usage\" ] || [ \"$2\" != \"--json\" ]; then echo 'bad args' >&2; exit 8; fi\n" +
-                    "cat <<'EOF'\n" +
-                    "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.75,\"reset_time\":\"2026-12-30T00:00:00Z\"}]}]}}}\n" +
-                    "EOF");
+                const string payload = "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.75,\"reset_time\":\"2026-12-30T00:00:00Z\"}]}]}}}";
+                string script;
+                if (IsWindows)
+                {
+                    string jsonPath = Path.Combine(tmp.Path, "ok.json");
+                    File.WriteAllText(jsonPath, payload + "\r\n", Utf8NoBom);
+                    script = CreateScript(tmp, "agy-ok",
+                        "if not \"%AGY_CLI_DISABLE_AUTO_UPDATE%\"==\"true\" (\r\n" +
+                        "  echo missing guard>&2\r\n" +
+                        "  exit /b 9\r\n" +
+                        ")\r\n" +
+                        "if not \"%~1\"==\"usage\" (\r\n" +
+                        "  echo bad args>&2\r\n" +
+                        "  exit /b 8\r\n" +
+                        ")\r\n" +
+                        "if not \"%~2\"==\"--json\" (\r\n" +
+                        "  echo bad args>&2\r\n" +
+                        "  exit /b 8\r\n" +
+                        ")\r\n" +
+                        "type \"%~dp0ok.json\"\r\n" +
+                        "exit /b 0");
+                }
+                else
+                {
+                    script = CreateScript(tmp, "agy-ok",
+                        "if [ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" != \"true\" ]; then echo 'missing guard' >&2; exit 9; fi\n" +
+                        "if [ \"$1\" != \"usage\" ] || [ \"$2\" != \"--json\" ]; then echo 'bad args' >&2; exit 8; fi\n" +
+                        "cat <<'EOF'\n" +
+                        payload + "\n" +
+                        "EOF");
+                }
 
                 var provider = new AgyCliQuotaProvider(() => script);
                 var snap = await provider.FetchAsync(CancellationToken.None);
@@ -44,9 +83,15 @@ namespace AgUsage.Tests
         {
             using (var tmp = new TempDir())
             {
-                string notSigned = CreateScript(tmp, "agy-auth", "echo 'Authentication required: please sign in' >&2; exit 1");
-                string apiKey = CreateScript(tmp, "agy-apikey", "echo 'Quota unavailable with Gemini API key' >&2; exit 1");
-                string tooOld = CreateScript(tmp, "agy-old", "echo 'unknown command: usage' >&2; exit 2");
+                string notSigned = CreateScript(tmp, "agy-auth", IsWindows
+                    ? "echo Authentication required: please sign in>&2\r\nexit /b 1"
+                    : "echo 'Authentication required: please sign in' >&2; exit 1");
+                string apiKey = CreateScript(tmp, "agy-apikey", IsWindows
+                    ? "echo Quota unavailable with Gemini API key>&2\r\nexit /b 1"
+                    : "echo 'Quota unavailable with Gemini API key' >&2; exit 1");
+                string tooOld = CreateScript(tmp, "agy-old", IsWindows
+                    ? "echo unknown command: usage>&2\r\nexit /b 2"
+                    : "echo 'unknown command: usage' >&2; exit 2");
 
                 Assert.Equal(QuotaStatus.NotSignedIn, (await new AgyCliQuotaProvider(() => notSigned).FetchAsync(CancellationToken.None)).Status);
                 Assert.Equal(QuotaStatus.ApiKeyMode, (await new AgyCliQuotaProvider(() => apiKey).FetchAsync(CancellationToken.None)).Status);
@@ -59,7 +104,9 @@ namespace AgUsage.Tests
         {
             using (var tmp = new TempDir())
             {
-                string hung = CreateScript(tmp, "agy-hang", "sleep 30");
+                string hung = CreateScript(tmp, "agy-hang", IsWindows
+                    ? "ping -n 31 127.0.0.1 >nul"
+                    : "sleep 30");
                 var provider = new AgyCliQuotaProvider(() => hung, TimeSpan.FromMilliseconds(400));
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var snap = await provider.FetchAsync(CancellationToken.None);
@@ -74,7 +121,19 @@ namespace AgUsage.Tests
         {
             using (var tmp = new TempDir())
             {
-                string huge = CreateScript(tmp, "agy-huge", "head -c 1200000 /dev/zero | tr '\\0' 'a'");
+                string huge;
+                if (IsWindows)
+                {
+                    string hugePath = Path.Combine(tmp.Path, "huge.txt");
+                    File.WriteAllText(hugePath, new string('a', 1200000), Utf8NoBom);
+                    huge = CreateScript(tmp, "agy-huge",
+                        "type \"%~dp0huge.txt\"\r\n" +
+                        "exit /b 0");
+                }
+                else
+                {
+                    huge = CreateScript(tmp, "agy-huge", "head -c 1200000 /dev/zero | tr '\\0' 'a'");
+                }
                 var provider = new AgyCliQuotaProvider(() => huge, TimeSpan.FromSeconds(10));
                 var snap = await provider.FetchAsync(CancellationToken.None);
                 Assert.Equal(QuotaStatus.Error, snap.Status);

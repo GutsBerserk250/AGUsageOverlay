@@ -99,19 +99,22 @@ namespace AgUsage.Core
         {
             lock (_stateLock)
             {
-                if (_disposed != 0 || _started)
+                if (Volatile.Read(ref _disposed) != 0 || _started)
                     return;
                 _started = true;
+
+                int quotaMs = GetQuotaIntervalMsLocked();
+                int pollMs = GetRealtimePollIntervalMsLocked();
+
+                _quotaTimer = new Timer(_ => SafeTimerCallback(() => TriggerQuotaRefresh(false)), null, quotaMs, quotaMs);
+                _realtimePollTimer = new Timer(_ => SafeTimerCallback(() => TriggerTokenAndActivityRescan(userInitiated: false)), null, pollMs, pollMs);
+                _tokenDebounceTimer = new Timer(_ => SafeTimerCallback(() => TriggerTokenAndActivityRescan(userInitiated: false)), null, Timeout.Infinite, Timeout.Infinite);
             }
 
             RebuildWatchers();
 
-            int quotaMs = GetQuotaIntervalMs();
-            int pollMs = GetRealtimePollIntervalMs();
-
-            _quotaTimer = new Timer(_ => SafeTimerCallback(() => TriggerQuotaRefresh(false)), null, quotaMs, quotaMs);
-            _realtimePollTimer = new Timer(_ => SafeTimerCallback(() => TriggerTokenAndActivityRescan(userInitiated: false)), null, pollMs, pollMs);
-            _tokenDebounceTimer = new Timer(_ => SafeTimerCallback(() => TriggerTokenAndActivityRescan(userInitiated: false)), null, Timeout.Infinite, Timeout.Infinite);
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
 
             // Immediate initial refresh off the caller thread
             TriggerTokenAndActivityRescan(userInitiated: true);
@@ -147,7 +150,7 @@ namespace AgUsage.Core
 
         public void ApplySettings(AppSettings s)
         {
-            if (_disposed != 0 || s == null)
+            if (Volatile.Read(ref _disposed) != 0 || s == null)
                 return;
 
             bool intervalChanged;
@@ -155,9 +158,17 @@ namespace AgUsage.Core
             bool rootsChanged;
             bool modeChanged;
             bool agyPathChanged;
+            bool started;
+            Timer quotaTimer = null;
+            Timer pollTimer = null;
+            int quotaMs = 0;
+            int pollMs = 0;
 
             lock (_stateLock)
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
+
                 var old = _settings;
                 var next = CloneSettings(s);
 
@@ -168,21 +179,32 @@ namespace AgUsage.Core
                 agyPathChanged = !string.Equals(old.AgyPath ?? "", next.AgyPath ?? "", StringComparison.Ordinal);
 
                 _settings = next;
+                started = _started;
+
+                if (intervalChanged && _quotaTimer != null)
+                {
+                    quotaTimer = _quotaTimer;
+                    quotaMs = GetQuotaIntervalMsLocked();
+                }
+
+                if (pollChanged && _realtimePollTimer != null)
+                {
+                    pollTimer = _realtimePollTimer;
+                    pollMs = GetRealtimePollIntervalMsLocked();
+                }
             }
 
-            if (intervalChanged && _quotaTimer != null)
+            if (quotaTimer != null)
             {
-                int quotaMs = GetQuotaIntervalMs();
-                try { _quotaTimer.Change(quotaMs, quotaMs); } catch { }
+                try { quotaTimer.Change(quotaMs, quotaMs); } catch { }
             }
 
-            if (pollChanged && _realtimePollTimer != null)
+            if (pollTimer != null)
             {
-                int pollMs = GetRealtimePollIntervalMs();
-                try { _realtimePollTimer.Change(pollMs, pollMs); } catch { }
+                try { pollTimer.Change(pollMs, pollMs); } catch { }
             }
 
-            if (rootsChanged && _started)
+            if (rootsChanged && started)
                 RebuildWatchers();
 
             if (rootsChanged || modeChanged)
@@ -194,7 +216,7 @@ namespace AgUsage.Core
 
         public void SetUpdateInfo(UpdateInfo info)
         {
-            if (_disposed != 0)
+            if (Volatile.Read(ref _disposed) != 0)
                 return;
             lock (_stateLock)
                 _latestUpdates = info ?? new UpdateInfo();
@@ -208,29 +230,38 @@ namespace AgUsage.Core
 
             try { _cts.Cancel(); } catch { }
 
-            DisposeTimer(ref _quotaTimer);
-            DisposeTimer(ref _realtimePollTimer);
-            DisposeTimer(ref _tokenDebounceTimer);
+            Timer quotaTimer;
+            Timer pollTimer;
+            Timer debounceTimer;
+            lock (_stateLock)
+            {
+                quotaTimer = _quotaTimer;
+                _quotaTimer = null;
+                pollTimer = _realtimePollTimer;
+                _realtimePollTimer = null;
+                debounceTimer = _tokenDebounceTimer;
+                _tokenDebounceTimer = null;
+            }
+
+            DisposeTimer(quotaTimer);
+            DisposeTimer(pollTimer);
+            DisposeTimer(debounceTimer);
             ClearWatchers();
 
             try { _cts.Dispose(); } catch { }
         }
 
-        private int GetQuotaIntervalMs()
+        private int GetQuotaIntervalMsLocked()
         {
-            int seconds;
-            lock (_stateLock)
-                seconds = _settings.QuotaRefreshSeconds;
+            int seconds = _settings.QuotaRefreshSeconds;
             if (seconds < 15) seconds = 15;
             if (seconds > 3600) seconds = 3600;
             return seconds * 1000;
         }
 
-        private int GetRealtimePollIntervalMs()
+        private int GetRealtimePollIntervalMsLocked()
         {
-            int seconds;
-            lock (_stateLock)
-                seconds = _settings.RealtimePollSeconds;
+            int seconds = _settings.RealtimePollSeconds;
             if (seconds < 1) seconds = 1;
             if (seconds > 30) seconds = 30;
             return seconds * 1000;
@@ -447,9 +478,15 @@ namespace AgUsage.Core
 
         private void ScheduleDebouncedTokenRescan()
         {
-            if (_disposed != 0)
+            if (Volatile.Read(ref _disposed) != 0)
                 return;
-            var timer = _tokenDebounceTimer;
+            Timer timer;
+            lock (_stateLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
+                timer = _tokenDebounceTimer;
+            }
             if (timer == null)
                 return;
             try
@@ -497,21 +534,25 @@ namespace AgUsage.Core
         {
             List<string> extraRoots;
             lock (_stateLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
                 extraRoots = new List<string>(_settings.ExtraHistoryRoots);
-
-            ClearWatchers();
+            }
 
             lock (_watcherLock)
             {
-                if (_disposed != 0)
+                ClearWatchersLocked();
+                if (Volatile.Read(ref _disposed) != 0)
                     return;
 
                 var dirs = HistoryLocator.GetWatchDirectories(_homeDir, extraRoots);
                 for (int i = 0; i < dirs.Count; i++)
                 {
+                    FileSystemWatcher fsw = null;
                     try
                     {
-                        var fsw = new FileSystemWatcher(dirs[i], "*.db*")
+                        fsw = new FileSystemWatcher(dirs[i], "*.db*")
                         {
                             IncludeSubdirectories = false,
                             InternalBufferSize = WatcherInternalBufferBytes,
@@ -524,17 +565,22 @@ namespace AgUsage.Core
                         fsw.Renamed += OnHistoryFileRenamed;
                         fsw.Error += OnWatcherError;
                         _watchers.Add(fsw);
+                        fsw = null;
                     }
-                    catch { }
+                    catch
+                    {
+                        try { fsw?.Dispose(); } catch { }
+                    }
                 }
 
                 // Watch brain directories for live task.md / transcript.jsonl updates
                 var brainDirs = ProjectActivityScanner.GetBrainWatchDirectories(_homeDir);
                 for (int i = 0; i < brainDirs.Count; i++)
                 {
+                    FileSystemWatcher bfsw = null;
                     try
                     {
-                        var bfsw = new FileSystemWatcher(brainDirs[i])
+                        bfsw = new FileSystemWatcher(brainDirs[i])
                         {
                             IncludeSubdirectories = true,
                             InternalBufferSize = WatcherInternalBufferBytes,
@@ -546,28 +592,36 @@ namespace AgUsage.Core
                         bfsw.Renamed += OnHistoryFileRenamed;
                         bfsw.Error += OnWatcherError;
                         _watchers.Add(bfsw);
+                        bfsw = null;
                     }
-                    catch { }
+                    catch
+                    {
+                        try { bfsw?.Dispose(); } catch { }
+                    }
                 }
 
                 string parentGemini = HistoryLocator.GetParentGeminiDir(_homeDir);
                 if (parentGemini != null)
                 {
+                    FileSystemWatcher pfsw = null;
                     try
                     {
-                        _parentWatcher = new FileSystemWatcher(parentGemini)
+                        pfsw = new FileSystemWatcher(parentGemini)
                         {
                             IncludeSubdirectories = false,
                             InternalBufferSize = WatcherInternalBufferBytes,
                             NotifyFilter = NotifyFilters.DirectoryName,
                             EnableRaisingEvents = true,
                         };
-                        _parentWatcher.Created += OnParentDirEvent;
-                        _parentWatcher.Renamed += OnParentDirRenamed;
-                        _parentWatcher.Error += OnParentWatcherError;
+                        pfsw.Created += OnParentDirEvent;
+                        pfsw.Renamed += OnParentDirRenamed;
+                        pfsw.Error += OnParentWatcherError;
+                        _parentWatcher = pfsw;
+                        pfsw = null;
                     }
                     catch
                     {
+                        try { pfsw?.Dispose(); } catch { }
                         _parentWatcher = null;
                     }
                 }
@@ -647,36 +701,40 @@ namespace AgUsage.Core
         {
             lock (_watcherLock)
             {
-                for (int i = 0; i < _watchers.Count; i++)
-                {
-                    try
-                    {
-                        _watchers[i].EnableRaisingEvents = false;
-                        _watchers[i].Dispose();
-                    }
-                    catch { }
-                }
-                _watchers.Clear();
-
-                if (_parentWatcher != null)
-                {
-                    try
-                    {
-                        _parentWatcher.EnableRaisingEvents = false;
-                        _parentWatcher.Dispose();
-                    }
-                    catch { }
-                    _parentWatcher = null;
-                }
+                ClearWatchersLocked();
             }
         }
 
-        private static void DisposeTimer(ref Timer timer)
+        private void ClearWatchersLocked()
         {
-            var t = Interlocked.Exchange(ref timer, null);
-            if (t != null)
+            for (int i = 0; i < _watchers.Count; i++)
             {
-                try { t.Dispose(); } catch { }
+                try
+                {
+                    _watchers[i].EnableRaisingEvents = false;
+                    _watchers[i].Dispose();
+                }
+                catch { }
+            }
+            _watchers.Clear();
+
+            if (_parentWatcher != null)
+            {
+                try
+                {
+                    _parentWatcher.EnableRaisingEvents = false;
+                    _parentWatcher.Dispose();
+                }
+                catch { }
+                _parentWatcher = null;
+            }
+        }
+
+        private static void DisposeTimer(Timer timer)
+        {
+            if (timer != null)
+            {
+                try { timer.Dispose(); } catch { }
             }
         }
 

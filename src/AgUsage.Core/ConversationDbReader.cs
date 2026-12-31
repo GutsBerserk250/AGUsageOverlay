@@ -12,6 +12,10 @@ namespace AgUsage.Core
     /// </summary>
     public static class ConversationDbReader
     {
+        internal static readonly string TempBaseDir = Path.Combine(Path.GetTempPath(), "AGUsageOverlay");
+        internal const long MaxSqliteCopyBytes = 128L * 1024 * 1024;
+        internal static readonly TimeSpan StaleTempMaxAge = TimeSpan.FromMinutes(2);
+
         public static List<TokenUsageEvent> Read(HistoryDb db)
         {
             if (db == null || string.IsNullOrEmpty(db.Path))
@@ -34,21 +38,30 @@ namespace AgUsage.Core
 
         private static List<TokenUsageEvent> ReadViaTempCopy(string sourcePath, string sessionId, string client)
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), "ag-usage-db-" + Guid.NewGuid().ToString("N"));
+            CleanupStaleTempDirs(TempBaseDir, StaleTempMaxAge);
+
+            long totalBytes;
+            if (!TryCheckTotalCopySize(sourcePath, MaxSqliteCopyBytes, out totalBytes))
+                return new List<TokenUsageEvent>();
+
+            Directory.CreateDirectory(TempBaseDir);
+            string tempDir = Path.Combine(TempBaseDir, "ag-usage-db-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             try
             {
+                long remaining = MaxSqliteCopyBytes;
                 string fileName = Path.GetFileName(sourcePath);
                 string copyPath = Path.Combine(tempDir, fileName);
-                CopyFileShared(sourcePath, copyPath);
+                if (!TryCopyFileShared(sourcePath, copyPath, ref remaining))
+                    return new List<TokenUsageEvent>();
 
                 string walSrc = sourcePath + "-wal";
-                if (File.Exists(walSrc))
-                    CopyFileShared(walSrc, copyPath + "-wal");
+                if (File.Exists(walSrc) && !TryCopyFileShared(walSrc, copyPath + "-wal", ref remaining))
+                    return new List<TokenUsageEvent>();
 
                 string shmSrc = sourcePath + "-shm";
-                if (File.Exists(shmSrc))
-                    CopyFileShared(shmSrc, copyPath + "-shm");
+                if (File.Exists(shmSrc) && !TryCopyFileShared(shmSrc, copyPath + "-shm", ref remaining))
+                    return new List<TokenUsageEvent>();
 
                 return ReadFromPath(copyPath, sessionId, client);
             }
@@ -66,12 +79,125 @@ namespace AgUsage.Core
             }
         }
 
-        private static void CopyFileShared(string src, string dst)
+        internal static bool TryCheckTotalCopySize(string sourcePath, long maxBytes, out long totalBytes)
         {
+            totalBytes = 0;
+            if (string.IsNullOrEmpty(sourcePath) || maxBytes < 0)
+                return false;
+
+            string[] candidates = new[] { sourcePath, sourcePath + "-wal", sourcePath + "-shm" };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                string path = candidates[i];
+                long len;
+                try
+                {
+                    if (!File.Exists(path))
+                        continue;
+                    len = new FileInfo(path).Length;
+                }
+                catch (FileNotFoundException)
+                {
+                    continue;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    continue;
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (len < 0 || len > maxBytes - totalBytes)
+                    return false;
+                totalBytes += len;
+            }
+            return true;
+        }
+
+        private static bool TryCopyFileShared(string src, string dst, ref long remainingBytes)
+        {
+            if (remainingBytes < 0)
+                return false;
+
+            byte[] buffer = new byte[81920];
             using (var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var output = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                input.CopyTo(output);
+                while (true)
+                {
+                    int read = input.Read(buffer, 0, buffer.Length);
+                    if (read <= 0)
+                        break;
+                    if (read > remainingBytes)
+                        return false;
+                    output.Write(buffer, 0, read);
+                    remainingBytes -= read;
+                }
+            }
+            return true;
+        }
+
+        internal static void CleanupStaleTempDirs(string baseDir, TimeSpan maxAge)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(baseDir))
+                    return;
+
+                string fullBase = Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!Directory.Exists(fullBase))
+                    return;
+
+                if ((File.GetAttributes(fullBase) & FileAttributes.ReparsePoint) != 0)
+                    return;
+
+                if (maxAge < TimeSpan.Zero)
+                    maxAge = TimeSpan.Zero;
+
+                DateTime cutoffUtc = DateTime.UtcNow - maxAge;
+                string basePrefix = fullBase + Path.DirectorySeparatorChar;
+                StringComparison comparison = Path.DirectorySeparatorChar == '\\'
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+                string[] subDirs = Directory.GetDirectories(fullBase);
+                for (int i = 0; i < subDirs.Length; i++)
+                {
+                    try
+                    {
+                        string sub = subDirs[i];
+                        string name = Path.GetFileName(sub);
+                        if (string.IsNullOrEmpty(name))
+                            continue;
+                        if (!name.StartsWith("ag-usage-db-", StringComparison.OrdinalIgnoreCase) &&
+                            !name.StartsWith("ag-usage-agy-", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string fullSub = Path.GetFullPath(sub);
+                        if (!fullSub.StartsWith(basePrefix, comparison))
+                            continue;
+
+                        if ((File.GetAttributes(fullSub) & FileAttributes.ReparsePoint) != 0)
+                            continue;
+
+                        if (Directory.GetLastWriteTimeUtc(fullSub) > cutoffUtc)
+                            continue;
+
+                        Directory.Delete(fullSub, true);
+                    }
+                    catch
+                    {
+                        // Best effort cleanup per directory.
+                    }
+                }
+            }
+            catch
+            {
+                // Best effort cleanup.
             }
         }
 

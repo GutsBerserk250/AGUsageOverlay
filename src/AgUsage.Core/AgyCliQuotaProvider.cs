@@ -112,7 +112,9 @@ namespace AgUsage.Core
                     "");
             }
 
-            string tempDir = Path.Combine(Path.GetTempPath(), "ag-usage-agy-" + Guid.NewGuid().ToString("N"));
+            ConversationDbReader.CleanupStaleTempDirs(ConversationDbReader.TempBaseDir, ConversationDbReader.StaleTempMaxAge);
+
+            string tempDir = Path.Combine(ConversationDbReader.TempBaseDir, "ag-usage-agy-" + Guid.NewGuid().ToString("N"));
             try
             {
                 Directory.CreateDirectory(tempDir);
@@ -559,11 +561,23 @@ namespace AgUsage.Core
         {
             try
             {
-                if (!string.IsNullOrEmpty(path) && Directory.Exists(path) &&
-                    !string.Equals(path, Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrEmpty(path) || !Directory.Exists(path))
+                    return;
+
+                string fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string fullTempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string fullTempBase = Path.GetFullPath(ConversationDbReader.TempBaseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+                if (string.Equals(fullPath, fullTempRoot, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fullPath, fullTempBase, StringComparison.OrdinalIgnoreCase))
                 {
-                    Directory.Delete(path, true);
+                    return;
                 }
+
+                if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
+                    return;
+
+                Directory.Delete(fullPath, true);
             }
             catch
             {

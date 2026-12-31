@@ -58,6 +58,7 @@ namespace AgUsage.Overlay
         private bool _dirty = true;
         private bool _topMostSuspended;
         private bool _sessionEventsWired;
+        private bool _timersDisposed;
 
         public OverlayWindow(
             AppSettings settings,
@@ -933,14 +934,23 @@ namespace AgUsage.Overlay
                     try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
                     _sessionEventsWired = false;
                 }
-                _topMostWatchdog.Stop();
-                _topMostWatchdog.Dispose();
-                _animTimer.Stop();
-                _animTimer.Dispose();
-                _tickTimer.Stop();
-                _tickTimer.Dispose();
+                if (!_timersDisposed)
+                {
+                    _timersDisposed = true;
+                    DisposeTimerSafe(_topMostWatchdog);
+                    DisposeTimerSafe(_animTimer);
+                    DisposeTimerSafe(_tickTimer);
+                }
             }
             base.Dispose(disposing);
+        }
+
+        private static void DisposeTimerSafe(Timer timer)
+        {
+            if (timer == null)
+                return;
+            try { timer.Stop(); } catch { }
+            try { timer.Dispose(); } catch { }
         }
     }
 }

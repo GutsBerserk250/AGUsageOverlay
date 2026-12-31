@@ -270,16 +270,18 @@ namespace AgUsage.Core
                 return _api.ColumnInt64(_stmt, col);
             }
 
+            internal const int MaxCellBytes = 4 * 1024 * 1024;
+
             public byte[] GetBlob(int col)
             {
                 if (IsNull(col))
-                    return new byte[0];
+                    return Array.Empty<byte>();
                 IntPtr ptr = _api.ColumnBlob(_stmt, col);
                 if (ptr == IntPtr.Zero)
-                    return new byte[0];
+                    return Array.Empty<byte>();
                 int len = _api.ColumnBytes(_stmt, col);
-                if (len <= 0)
-                    return new byte[0];
+                if (len <= 0 || len > MaxCellBytes)
+                    return Array.Empty<byte>();
                 byte[] buf = new byte[len];
                 Marshal.Copy(ptr, buf, 0, len);
                 return buf;
@@ -293,8 +295,8 @@ namespace AgUsage.Core
                 if (ptr == IntPtr.Zero)
                     return null;
                 int len = _api.ColumnBytes(_stmt, col);
-                if (len <= 0)
-                    return "";
+                if (len <= 0 || len > MaxCellBytes)
+                    return string.Empty;
                 byte[] buf = new byte[len];
                 Marshal.Copy(ptr, buf, 0, len);
                 return Encoding.UTF8.GetString(buf);
