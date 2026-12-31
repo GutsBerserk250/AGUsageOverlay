@@ -255,7 +255,7 @@ namespace AgUsage.Core
                 if (_settings.DismissedCompletedProjects == null)
                     _settings.DismissedCompletedProjects = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
 
-                _settings.DismissedCompletedProjects[target.SessionId] = ProjectDismissalFilter.CreateEntry(target, nowUtc);
+                ProjectDismissalFilter.RegisterDismissed(_settings.DismissedCompletedProjects, target, nowUtc);
                 _settings.DismissedCompletedProjects = ProjectDismissalFilter.Prune(_settings.DismissedCompletedProjects, nowUtc);
 
                 List<string> unused;
@@ -297,8 +297,8 @@ namespace AgUsage.Core
                     if (p == null || p.Status != ProjectActivityStatus.Completed || string.IsNullOrWhiteSpace(p.SessionId))
                         continue;
 
-                    _settings.DismissedCompletedProjects[p.SessionId] = ProjectDismissalFilter.CreateEntry(p, nowUtc);
-                    dismissedCount++;
+                    if (ProjectDismissalFilter.RegisterDismissed(_settings.DismissedCompletedProjects, p, nowUtc) > 0)
+                        dismissedCount++;
                 }
 
                 if (dismissedCount == 0)

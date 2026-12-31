@@ -222,7 +222,7 @@ namespace AgUsage.Tests
         }
 
         [Fact]
-        public void DismissalFilter_AutoReappears_WhenReturningToRunningWaitingOrNewProgress()
+        public void DismissalFilter_AutoReappears_OnlyWhenReturningToRunningOrWaiting()
         {
             DateTime now = DateTime.UtcNow;
             var completed = new ProjectActivity
@@ -234,18 +234,69 @@ namespace AgUsage.Tests
                 StepCount = 12,
                 LastActivityUtc = now.AddMinutes(-2),
             };
+            var entry = ProjectDismissalFilter.CreateEntry(completed, now);
             var dismissed = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase)
             {
-                { completed.SessionId, ProjectDismissalFilter.CreateEntry(completed, now) }
+                { completed.SessionId, entry }
             };
 
             // Still completed with identical signature -> stays hidden
             List<string> removed;
+            Assert.False(ProjectDismissalFilter.ShouldReappear(completed, entry));
             var hidden = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { completed } }, dismissed, out removed);
             Assert.Empty(hidden.Projects);
             Assert.Null(removed);
 
-            // 1) Returns to Running -> reappears immediately and is marked for removal
+            // 1) Changed CompletedSteps/TotalSteps while Completed -> stays hidden
+            var newSteps = new ProjectActivity
+            {
+                SessionId = "sess-reappear",
+                Status = ProjectActivityStatus.Completed,
+                CompletedSteps = 5,
+                TotalSteps = 6,
+                StepCount = 12,
+                LastActivityUtc = now.AddMinutes(-2),
+            };
+            Assert.False(ProjectDismissalFilter.ShouldReappear(newSteps, entry));
+            var rProg = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { newSteps } }, dismissed, out removed);
+            Assert.Empty(rProg.Projects);
+            Assert.Null(removed);
+
+            // 2) Increased StepCount while Completed -> stays hidden
+            var moreStepCount = new ProjectActivity
+            {
+                SessionId = "sess-reappear",
+                Status = ProjectActivityStatus.Completed,
+                CompletedSteps = 4,
+                TotalSteps = 4,
+                StepCount = 25,
+                LastActivityUtc = now.AddMinutes(-2),
+            };
+            Assert.False(ProjectDismissalFilter.ShouldReappear(moreStepCount, entry));
+            var rCount = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { moreStepCount } }, dismissed, out removed);
+            Assert.Empty(rCount.Projects);
+            Assert.Null(removed);
+
+            // 3) Newer LastActivityUtc (even after DismissedAtUtc) + all counters changed while Completed -> stays hidden
+            var newerAct = new ProjectActivity
+            {
+                SessionId = "sess-reappear",
+                Status = ProjectActivityStatus.Completed,
+                CompletedSteps = 7,
+                TotalSteps = 7,
+                StepCount = 30,
+                LastActivityUtc = now.AddSeconds(45),
+            };
+            Assert.False(ProjectDismissalFilter.ShouldReappear(newerAct, entry));
+            var rNewer = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { newerAct } }, dismissed, out removed);
+            Assert.Empty(rNewer.Projects);
+            Assert.Null(removed);
+
+            // 4) Idle / Recent do not trigger reappearance
+            Assert.False(ProjectDismissalFilter.ShouldReappear(new ProjectActivity { SessionId = "sess-reappear", Status = ProjectActivityStatus.Idle, LastActivityUtc = now.AddMinutes(1) }, entry));
+            Assert.False(ProjectDismissalFilter.ShouldReappear(new ProjectActivity { SessionId = "sess-reappear", Status = ProjectActivityStatus.Recent, LastActivityUtc = now.AddMinutes(1) }, entry));
+
+            // 5) Returns to Running -> reappears immediately and is marked for removal
             var backRunning = new ProjectActivity
             {
                 SessionId = "sess-reappear",
@@ -255,12 +306,13 @@ namespace AgUsage.Tests
                 StepCount = 12,
                 LastActivityUtc = now.AddMinutes(-2),
             };
+            Assert.True(ProjectDismissalFilter.ShouldReappear(backRunning, entry));
             var rRun = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { backRunning } }, dismissed, out removed);
             Assert.Single(rRun.Projects);
             Assert.Equal(1, rRun.RunningCount);
             Assert.Contains("sess-reappear", removed);
 
-            // 2) Returns to Waiting -> reappears immediately
+            // 6) Returns to Waiting -> reappears immediately and is marked for removal
             var backWaiting = new ProjectActivity
             {
                 SessionId = "sess-reappear",
@@ -270,37 +322,253 @@ namespace AgUsage.Tests
                 StepCount = 12,
                 LastActivityUtc = now.AddMinutes(-2),
             };
+            Assert.True(ProjectDismissalFilter.ShouldReappear(backWaiting, entry));
             var rWait = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { backWaiting } }, dismissed, out removed);
             Assert.Single(rWait.Projects);
             Assert.Contains("sess-reappear", removed);
+        }
 
-            // 3) Real progress change (CompletedSteps/TotalSteps) while Completed -> reappears
-            var newSteps = new ProjectActivity
+        [Fact]
+        public void DismissalFilter_RegisterDismissed_RegistersOnlyCompletedAgentsAndRespectsPruneCap()
+        {
+            DateTime now = DateTime.UtcNow;
+            var project = new ProjectActivity
             {
-                SessionId = "sess-reappear",
+                SessionId = "grp-main",
                 Status = ProjectActivityStatus.Completed,
-                CompletedSteps = 5,
-                TotalSteps = 5,
-                StepCount = 12,
-                LastActivityUtc = now.AddMinutes(-2),
+                CompletedSteps = 3,
+                TotalSteps = 3,
+                StepCount = 10,
+                LastActivityUtc = now.AddSeconds(-5),
+                Agents = new List<AgentActivity>
+                {
+                    null,
+                    new AgentActivity { SessionId = "GRP-MAIN", Status = ProjectActivityStatus.Completed, LastActivityUtc = now.AddSeconds(-10) },
+                    new AgentActivity { SessionId = "grp-sub-done", Status = ProjectActivityStatus.Completed, LastActivityUtc = now.AddSeconds(-15) },
+                    new AgentActivity { SessionId = "grp-sub-idle", Status = ProjectActivityStatus.Idle, LastActivityUtc = now.AddSeconds(-20) },
+                    new AgentActivity { SessionId = "grp-sub-recent", Status = ProjectActivityStatus.Recent, LastActivityUtc = now.AddSeconds(-25) },
+                    new AgentActivity { SessionId = "   ", Status = ProjectActivityStatus.Completed, LastActivityUtc = now.AddSeconds(-30) },
+                }
             };
-            var rProg = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { newSteps } }, dismissed, out removed);
-            Assert.Single(rProg.Projects);
-            Assert.Contains("sess-reappear", removed);
 
-            // 4) Newer LastActivityUtc while Completed -> reappears
-            var newerAct = new ProjectActivity
+            var map = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+            int added = ProjectDismissalFilter.RegisterDismissed(map, project, now);
+            Assert.Equal(2, added);
+            Assert.Equal(2, map.Count);
+            Assert.True(map.ContainsKey("grp-main"));
+            Assert.True(map.ContainsKey("grp-sub-done"));
+            Assert.False(map.ContainsKey("grp-sub-idle"));
+            Assert.False(map.ContainsKey("grp-sub-recent"));
+
+            // Subagent rotating to card head while Completed stays hidden even with newer activity and step counts
+            var rotated = new ProjectActivity
             {
-                SessionId = "sess-reappear",
+                SessionId = "grp-sub-done",
                 Status = ProjectActivityStatus.Completed,
-                CompletedSteps = 4,
-                TotalSteps = 4,
-                StepCount = 12,
-                LastActivityUtc = now.AddSeconds(5),
+                CompletedSteps = 9,
+                TotalSteps = 9,
+                StepCount = 42,
+                LastActivityUtc = now.AddMinutes(5),
             };
-            var rNewer = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { newerAct } }, dismissed, out removed);
-            Assert.Single(rNewer.Projects);
-            Assert.Contains("sess-reappear", removed);
+            List<string> removed;
+            var filtered = ProjectDismissalFilter.ApplyFilter(new ActivityReport { Projects = new List<ProjectActivity> { rotated } }, map, out removed);
+            Assert.Empty(filtered.Projects);
+            Assert.Null(removed);
+
+            // Pruning cap (50 entries) still applies across root + many completed agents
+            var largeProject = new ProjectActivity
+            {
+                SessionId = "large-root",
+                Status = ProjectActivityStatus.Completed,
+                LastActivityUtc = now,
+                Agents = new List<AgentActivity>()
+            };
+            for (int i = 0; i < 60; i++)
+            {
+                largeProject.Agents.Add(new AgentActivity
+                {
+                    SessionId = "large-sub-" + i.ToString("D2"),
+                    Status = ProjectActivityStatus.Completed,
+                    LastActivityUtc = now.AddSeconds(-(i + 1)),
+                });
+            }
+            var largeMap = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+            ProjectDismissalFilter.RegisterDismissed(largeMap, largeProject, now);
+            var pruned = ProjectDismissalFilter.Prune(largeMap, now);
+            Assert.Equal(ProjectDismissalFilter.MaxEntries, pruned.Count);
+            Assert.True(pruned.ContainsKey("large-root"));
+            Assert.True(pruned.ContainsKey("large-sub-00"));
+            Assert.False(pruned.ContainsKey("large-sub-59"));
+        }
+
+        [Fact]
+        public async Task UsageEngine_DismissProject_SuppressesGroupedSubagentRotationUntilRunning()
+        {
+            using (var tmp = new TempDir())
+            {
+                string brainRoot = Path.Combine(tmp.Path, ".gemini", "antigravity", "brain");
+                string rootDir = Path.Combine(brainRoot, "grp-root-01");
+                string sub1Dir = Path.Combine(brainRoot, "grp-sub-01");
+                string sub2Dir = Path.Combine(brainRoot, "grp-sub-02");
+                string sub1Logs = Path.Combine(sub1Dir, ".system_generated", "logs");
+                string sub2Logs = Path.Combine(sub2Dir, ".system_generated", "logs");
+                Directory.CreateDirectory(rootDir);
+                Directory.CreateDirectory(sub1Logs);
+                Directory.CreateDirectory(sub2Logs);
+
+                string sub1TaskPath = Path.Combine(sub1Dir, "task.md");
+                string sub1TrPath = Path.Combine(sub1Logs, "transcript.jsonl");
+                string sub2TaskPath = Path.Combine(sub2Dir, "task.md");
+                string sub2TrPath = Path.Combine(sub2Logs, "transcript.jsonl");
+                string rootTaskPath = Path.Combine(rootDir, "task.md");
+                DateTime initialUtc = DateTime.UtcNow.AddSeconds(-30);
+
+                File.WriteAllText(rootTaskPath, "# Grupo\n- [x] raiz\n", Utf8NoBom);
+                File.WriteAllText(sub1TaskPath, "# Sub 1\n- [x] a\n", Utf8NoBom);
+                File.WriteAllText(sub1TrPath,
+                    "{\"step_index\":1,\"source\":\"USER\",\"content\":\"sender=grp-root-01\"}\n" +
+                    "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Listo sub1\"}\n",
+                    Utf8NoBom);
+                File.WriteAllText(sub2TaskPath, "# Sub 2\n- [x] b\n", Utf8NoBom);
+                File.WriteAllText(sub2TrPath,
+                    "{\"step_index\":1,\"source\":\"USER\",\"content\":\"sender=grp-root-01\"}\n" +
+                    "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Listo sub2\"}\n",
+                    Utf8NoBom);
+
+                File.SetLastWriteTimeUtc(rootTaskPath, initialUtc);
+                File.SetLastWriteTimeUtc(sub1TaskPath, initialUtc);
+                File.SetLastWriteTimeUtc(sub1TrPath, initialUtc);
+                File.SetLastWriteTimeUtc(sub2TaskPath, initialUtc);
+                File.SetLastWriteTimeUtc(sub2TrPath, initialUtc);
+
+                var gotGrouped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var gotSub1Running = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var settings = new AppSettings { RealtimePollSeconds = 1, QuotaRefreshSeconds = 300 };
+                using (var engine = new UsageEngine(settings, tmp.Path, ct =>
+                    Task.FromResult(new QuotaSnapshot { Status = QuotaStatus.Ok, FetchedUtc = DateTime.UtcNow })))
+                {
+                    engine.StateChanged += st =>
+                    {
+                        if (st.Activity != null && st.Activity.Projects.Count == 1)
+                        {
+                            var p = st.Activity.Projects[0];
+                            if (p.SessionId == "grp-root-01" && p.Agents != null && p.Agents.Count == 3)
+                                gotGrouped.TrySetResult(true);
+                            if (p.IsRunning && p.Agents != null && p.Agents.Any(a => a.SessionId == "grp-sub-01" && a.IsRunning))
+                                gotSub1Running.TrySetResult(true);
+                        }
+                    };
+
+                    engine.Start();
+                    await Task.WhenAny(gotGrouped.Task, Task.Delay(4000));
+                    Assert.True(gotGrouped.Task.IsCompletedSuccessfully);
+
+                    bool dismissedOk = engine.DismissProject("grp-root-01");
+                    Assert.True(dismissedOk);
+                    Assert.Empty(engine.Current.Activity.Projects);
+
+                    var snapshot = engine.GetDismissedProjectsSnapshot();
+                    Assert.True(snapshot.ContainsKey("grp-root-01"));
+                    Assert.True(snapshot.ContainsKey("grp-sub-01"));
+                    Assert.True(snapshot.ContainsKey("grp-sub-02"));
+
+                    // Remove root session and mutate completed sibling sub-1 so it re-heads the card with newer activity/steps
+                    Directory.Delete(rootDir, true);
+                    File.WriteAllText(sub1TaskPath, "# Sub 1\n- [x] a\n- [x] extra\n", Utf8NoBom);
+                    engine.RefreshNow();
+                    await Task.Delay(1200);
+
+                    Assert.Empty(engine.Current.Activity.Projects);
+                    snapshot = engine.GetDismissedProjectsSnapshot();
+                    Assert.True(snapshot.ContainsKey("grp-sub-01"));
+                    Assert.True(snapshot.ContainsKey("grp-sub-02"));
+
+                    // Transition rotated subagent back to Running via new non-terminal turn in transcript.jsonl -> must reappear immediately
+                    File.WriteAllText(sub1TaskPath, "# Sub 1\n- [x] a\n- [x] extra\n- [/] retomando\n", Utf8NoBom);
+                    File.AppendAllText(sub1TrPath,
+                        "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"RUNNING\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+                        Utf8NoBom);
+                    await Task.WhenAny(gotSub1Running.Task, Task.Delay(4000));
+                    Assert.True(gotSub1Running.Task.IsCompletedSuccessfully);
+                    Assert.Single(engine.Current.Activity.Projects);
+                    var active = engine.Current.Activity.Projects[0];
+                    Assert.True(active.IsRunning);
+                    Assert.Contains(active.Agents, a => a.SessionId == "grp-sub-01" && a.IsRunning);
+                    Assert.False(engine.GetDismissedProjectsSnapshot().ContainsKey(active.SessionId));
+                }
+            }
+        }
+
+        [Fact]
+        public async Task UsageEngine_DismissAllCompleted_RegistersCompletedSubagentsAndKeepsRotatedCardHidden()
+        {
+            using (var tmp = new TempDir())
+            {
+                string brainRoot = Path.Combine(tmp.Path, ".gemini", "antigravity", "brain");
+                string r1Dir = Path.Combine(brainRoot, "all-root-01");
+                string s1Dir = Path.Combine(brainRoot, "all-sub-01");
+                string s1Logs = Path.Combine(s1Dir, ".system_generated", "logs");
+                string r2Dir = Path.Combine(brainRoot, "all-root-02");
+                string s2Dir = Path.Combine(brainRoot, "all-sub-02");
+                string s2Logs = Path.Combine(s2Dir, ".system_generated", "logs");
+                Directory.CreateDirectory(r1Dir);
+                Directory.CreateDirectory(s1Logs);
+                Directory.CreateDirectory(r2Dir);
+                Directory.CreateDirectory(s2Logs);
+
+                File.WriteAllText(Path.Combine(r1Dir, "task.md"), "# P1\n- [x] done\n", Utf8NoBom);
+                File.WriteAllText(Path.Combine(s1Dir, "task.md"), "# S1\n- [x] done\n", Utf8NoBom);
+                File.WriteAllText(Path.Combine(s1Logs, "transcript.jsonl"),
+                    "{\"step_index\":1,\"source\":\"USER\",\"content\":\"sender=all-root-01\"}\n" +
+                    "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Listo\"}\n",
+                    Utf8NoBom);
+
+                File.WriteAllText(Path.Combine(r2Dir, "task.md"), "# P2\n- [x] done\n", Utf8NoBom);
+                File.WriteAllText(Path.Combine(s2Dir, "task.md"), "# S2\n- [x] done\n", Utf8NoBom);
+                File.WriteAllText(Path.Combine(s2Logs, "transcript.jsonl"),
+                    "{\"step_index\":1,\"source\":\"USER\",\"content\":\"sender=all-root-02\"}\n" +
+                    "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Listo\"}\n",
+                    Utf8NoBom);
+
+                var gotTwoGrouped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var settings = new AppSettings { RealtimePollSeconds = 1, QuotaRefreshSeconds = 300 };
+                using (var engine = new UsageEngine(settings, tmp.Path, ct =>
+                    Task.FromResult(new QuotaSnapshot { Status = QuotaStatus.Ok, FetchedUtc = DateTime.UtcNow })))
+                {
+                    engine.StateChanged += st =>
+                    {
+                        if (st.Activity != null && st.Activity.Projects.Count == 2 &&
+                            st.Activity.Projects.All(p => p.Agents != null && p.Agents.Count == 2))
+                        {
+                            gotTwoGrouped.TrySetResult(true);
+                        }
+                    };
+
+                    engine.Start();
+                    await Task.WhenAny(gotTwoGrouped.Task, Task.Delay(4000));
+                    Assert.True(gotTwoGrouped.Task.IsCompletedSuccessfully);
+
+                    int cleared = engine.DismissAllCompleted();
+                    Assert.Equal(2, cleared);
+                    Assert.Empty(engine.Current.Activity.Projects);
+
+                    var snapshot = engine.GetDismissedProjectsSnapshot();
+                    Assert.True(snapshot.ContainsKey("all-root-01"));
+                    Assert.True(snapshot.ContainsKey("all-sub-01"));
+                    Assert.True(snapshot.ContainsKey("all-root-02"));
+                    Assert.True(snapshot.ContainsKey("all-sub-02"));
+
+                    // Delete root 1 and bump completed sibling steps -> must remain hidden
+                    Directory.Delete(r1Dir, true);
+                    File.WriteAllText(Path.Combine(s1Dir, "task.md"), "# S1\n- [x] done\n- [x] done2\n", Utf8NoBom);
+                    File.SetLastWriteTimeUtc(Path.Combine(s1Dir, "task.md"), DateTime.UtcNow.AddSeconds(10));
+                    engine.RefreshNow();
+                    await Task.Delay(1200);
+
+                    Assert.Empty(engine.Current.Activity.Projects);
+                }
+            }
         }
 
         [Fact]

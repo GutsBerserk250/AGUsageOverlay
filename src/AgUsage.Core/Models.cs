@@ -418,7 +418,7 @@ namespace AgUsage.Core
 
     /// <summary>
     /// Smart dismissal filter for completed projects (net48 + net8.0):
-    /// hides dismissed completed sessions until they return to Running/Waiting or show real progress,
+    /// hides dismissed completed sessions until they return to Running or Waiting,
     /// and prunes entries older than 24 h or beyond the 50 most recent.
     /// </summary>
     public static class ProjectDismissalFilter
@@ -440,36 +440,63 @@ namespace AgUsage.Core
             };
         }
 
+        /// <summary>
+        /// Registers the project's primary SessionId and all Completed agent SessionIds
+        /// so a sibling subagent cannot re-head a grouped card and make it reappear.
+        /// Call <see cref="Prune"/> afterwards to enforce MaxEntries / MaxAgeHours.
+        /// </summary>
+        public static int RegisterDismissed(
+            IDictionary<string, DismissedProjectEntry> target,
+            ProjectActivity project,
+            DateTime dismissedAtUtc)
+        {
+            if (target == null || project == null || string.IsNullOrWhiteSpace(project.SessionId))
+                return 0;
+
+            string mainSid = project.SessionId.Trim();
+            DismissedProjectEntry mainEntry = CreateEntry(project, dismissedAtUtc);
+            target[mainSid] = mainEntry;
+            int registered = 1;
+
+            if (project.Agents != null && project.Agents.Count > 0)
+            {
+                DateTime utcDismissed = EnsureUtc(dismissedAtUtc);
+                for (int i = 0; i < project.Agents.Count; i++)
+                {
+                    var ag = project.Agents[i];
+                    if (ag == null || ag.Status != ProjectActivityStatus.Completed || string.IsNullOrWhiteSpace(ag.SessionId))
+                        continue;
+
+                    string agentSid = ag.SessionId.Trim();
+                    if (string.Equals(agentSid, mainSid, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    DateTime agentLastUtc = ag.LastActivityUtc != default(DateTime)
+                        ? EnsureUtc(ag.LastActivityUtc)
+                        : mainEntry.LastActivityUtc;
+
+                    target[agentSid] = new DismissedProjectEntry
+                    {
+                        DismissedAtUtc = utcDismissed,
+                        LastActivityUtc = agentLastUtc,
+                        CompletedSteps = mainEntry.CompletedSteps,
+                        TotalSteps = mainEntry.TotalSteps,
+                        StepCount = mainEntry.StepCount,
+                    };
+                    registered++;
+                }
+            }
+
+            return registered;
+        }
+
         public static bool ShouldReappear(ProjectActivity project, DismissedProjectEntry entry)
         {
             if (project == null || entry == null)
                 return false;
 
-            if (project.Status == ProjectActivityStatus.Running ||
-                project.Status == ProjectActivityStatus.Waiting)
-            {
-                return true;
-            }
-
-            if (project.CompletedSteps != entry.CompletedSteps ||
-                project.TotalSteps != entry.TotalSteps)
-            {
-                return true;
-            }
-
-            if (entry.StepCount > 0 && project.StepCount != entry.StepCount)
-                return true;
-
-            DateTime projUtc = EnsureUtc(project.LastActivityUtc);
-            DateTime entryUtc = EnsureUtc(entry.LastActivityUtc);
-            if (projUtc > entryUtc)
-                return true;
-
-            DateTime dismissedUtc = EnsureUtc(entry.DismissedAtUtc);
-            if (dismissedUtc != default(DateTime) && projUtc > dismissedUtc)
-                return true;
-
-            return false;
+            return project.Status == ProjectActivityStatus.Running ||
+                   project.Status == ProjectActivityStatus.Waiting;
         }
 
         public static ActivityReport ApplyFilter(
