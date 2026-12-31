@@ -1157,7 +1157,9 @@ namespace AgUsage.Overlay
                     if (fillW > 0.5f)
                     {
                         var fillRect = new RectangleF(ix, by, Math.Min(iw, fillW), bh);
-                        Color barCol = frac >= 0.999f ? BarGreen : LiveCyan;
+                        bool useGreen = !waiting && (completed || frac >= 0.999f);
+                        Color barStart = waiting ? Lighten(BarAmber, 0.14f) : ColorGemini;
+                        Color barCol = waiting ? BarAmber : (useGreen ? BarGreen : LiveCyan);
                         if (fillRect.Width <= bh + 1f)
                         {
                             DrawDot(g, barCol, fillRect.X, fillRect.Y, bh);
@@ -1165,7 +1167,7 @@ namespace AgUsage.Overlay
                         else
                         {
                             using (var fp = RoundRect(fillRect, bh / 2f))
-                            using (var lg = new LinearGradientBrush(fillRect, ColorGemini, barCol, LinearGradientMode.Horizontal))
+                            using (var lg = new LinearGradientBrush(fillRect, barStart, barCol, LinearGradientMode.Horizontal))
                             {
                                 g.FillPath(lg, fp);
                             }
@@ -1822,8 +1824,9 @@ namespace AgUsage.Overlay
 
         /// <summary>
         /// Emulates tabular numerals in GDI+ by placing every digit ('0'..'9') inside a fixed
-        /// cell of width <c>maxDigitWidth</c> (right-aligned inside the cell) and separating
-        /// trailing units (M, K, B, %) with a constant <c>3f * s</c> gap.
+        /// cell of width <c>maxDigitWidth</c> (right-aligned inside the cell), decimal separators
+        /// ('.', ',') inside a proportional <c>0.42f * maxDigitWidth</c> centered cell, and
+        /// trailing units (M, K, B, %) separated by a constant <c>3f * s</c> gap.
         /// </summary>
         private static float DrawTabularNumber(
             Graphics g,
@@ -1847,6 +1850,7 @@ namespace AgUsage.Overlay
 
             using (var typoSf = (StringFormat)StringFormat.GenericTypographic.Clone())
             using (var cellSf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            using (var sepSf = (StringFormat)StringFormat.GenericTypographic.Clone())
             using (var brush = new SolidBrush(color))
             {
                 typoSf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
@@ -1857,6 +1861,10 @@ namespace AgUsage.Overlay
                 cellSf.Alignment = StringAlignment.Far;
                 cellSf.LineAlignment = StringAlignment.Near;
 
+                sepSf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+                sepSf.Alignment = StringAlignment.Center;
+                sepSf.LineAlignment = StringAlignment.Near;
+
                 float maxDigitW = 0f;
                 for (int d = 0; d <= 9; d++)
                 {
@@ -1864,6 +1872,7 @@ namespace AgUsage.Overlay
                     if (dw > maxDigitW) maxDigitW = dw;
                 }
                 maxDigitW = (float)Math.Ceiling(maxDigitW);
+                float sepCellW = Math.Max(2f * s, maxDigitW * 0.42f);
                 float lineH = Math.Max(font.GetHeight(g) + 2f, 10f * s);
 
                 var widths = new float[numberPart.Length];
@@ -1875,10 +1884,13 @@ namespace AgUsage.Overlay
                     {
                         widths[i] = maxDigitW;
                     }
+                    else if (ch == '.' || ch == ',')
+                    {
+                        widths[i] = sepCellW;
+                    }
                     else
                     {
-                        float cw = g.MeasureString(ch.ToString(), font, PointF.Empty, typoSf).Width;
-                        widths[i] = ch == '.' || ch == ',' ? Math.Max(2.5f * s, cw) : cw;
+                        widths[i] = g.MeasureString(ch.ToString(), font, PointF.Empty, typoSf).Width;
                     }
                     numTotalW += widths[i];
                 }
@@ -1905,6 +1917,10 @@ namespace AgUsage.Overlay
                     if (ch >= '0' && ch <= '9')
                     {
                         g.DrawString(ch.ToString(), font, brush, new RectangleF(cursorX, y, cw, lineH), cellSf);
+                    }
+                    else if (ch == '.' || ch == ',')
+                    {
+                        g.DrawString(ch.ToString(), font, brush, new RectangleF(cursorX, y, cw, lineH), sepSf);
                     }
                     else
                     {
@@ -2016,20 +2032,31 @@ namespace AgUsage.Overlay
             Graphics g, string text, float anchorX, float y, Font font,
             Color textColor, Color bgColor, Color borderColor, float s, bool alignRight)
         {
-            var sz = g.MeasureString(text, font);
-            float padX = 7f * s;
-            float padY = 2f * s;
-            float pw = sz.Width + padX * 2f;
-            float ph = sz.Height + padY * 2f;
-            float px = alignRight ? anchorX - pw : anchorX;
-            var rect = new RectangleF(px, y, pw, ph);
-            using (var path = RoundRect(rect, Math.Min(ph / 2f, 5f * s)))
+            using (var sf = (StringFormat)StringFormat.GenericTypographic.Clone())
             {
-                using (var bg = new SolidBrush(bgColor)) g.FillPath(bg, path);
-                using (var pen = new Pen(borderColor, 1f)) g.DrawPath(pen, path);
+                sf.FormatFlags |= StringFormatFlags.NoWrap;
+                sf.Alignment = StringAlignment.Near;
+                sf.LineAlignment = StringAlignment.Center;
+
+                var sz = g.MeasureString(text, font, PointF.Empty, sf);
+                float padX = 7.5f * s;
+                float padY = 2.5f * s;
+                float pw = (float)Math.Ceiling(sz.Width) + padX * 2f;
+                float ph = (float)Math.Ceiling(sz.Height) + padY * 2f;
+                float px = alignRight ? anchorX - pw : anchorX;
+                var rect = new RectangleF(px, y, pw, ph);
+                using (var path = RoundRect(rect, Math.Min(ph / 2f, 5f * s)))
+                {
+                    using (var bg = new SolidBrush(bgColor)) g.FillPath(bg, path);
+                    using (var pen = new Pen(borderColor, 1f)) g.DrawPath(pen, path);
+                }
+
+                sf.Alignment = StringAlignment.Center;
+                using (var br = new SolidBrush(textColor))
+                {
+                    g.DrawString(text, font, br, rect, sf);
+                }
             }
-            using (var br = new SolidBrush(textColor))
-                g.DrawString(text, font, br, px + padX, y + padY);
         }
 
         private static void DrawDivider(Graphics g, float x, float y, float w)
