@@ -145,9 +145,169 @@ namespace AgUsage.Overlay
             };
             RenderToFile(finishedState, settings, nowUtc, Path.Combine(outDir, "overlay_finished_idle.png"));
 
+            // Narrow width variant (long project/agent names + XHigh/High/Low tier pills)
+            var narrowState = BuildNarrowState(nowUtc);
+            var narrowSettings = new AppSettings
+            {
+                ScalePercent = 100,
+                OverlayWidth = OverlayRenderer.MinLogicalWidth,
+                OpacityPercent = 94,
+                ShowTokenBreakdown = true,
+                Compact = false,
+                Hotkey = HotkeyMode.PlusAny,
+                WeekMode = WeekMode.QuotaCycle
+            };
+            RenderToFile(narrowState, narrowSettings, nowUtc, Path.Combine(outDir, "overlay_narrow.png"));
+
+            // Waiting-for-user variant (non-live freshness + QuotaRefreshing header/line check)
+            var waitingState = BuildWaitingState(nowUtc);
+            RenderToFile(waitingState, settings, nowUtc, Path.Combine(outDir, "overlay_waiting.png"));
+
+            // Verify all required selftest PNG outputs exist and have valid dimensions
+            string[] required =
+            {
+                "overlay_demo.png",
+                "overlay_compact.png",
+                "overlay_minimized.png",
+                "overlay_narrow.png",
+                "overlay_waiting.png"
+            };
+            for (int i = 0; i < required.Length; i++)
+            {
+                string full = Path.Combine(outDir, required[i]);
+                if (!File.Exists(full))
+                    throw new InvalidOperationException("Missing selftest output: " + required[i]);
+                using (var img = Image.FromFile(full))
+                {
+                    if (img.Width <= 0 || img.Height <= 0)
+                        throw new InvalidOperationException("Invalid selftest image dimensions: " + required[i]);
+                }
+            }
+
             var selftestTxt = Path.Combine(outDir, "selftest.txt");
             File.WriteAllText(selftestTxt, "OK\n");
             return 0;
+        }
+
+        private static UsageState BuildNarrowState(DateTime nowUtc)
+        {
+            var baseState = BuildDemoState(nowUtc);
+            baseState.UpdatedUtc = nowUtc.AddSeconds(-4);
+            baseState.Activity = new ActivityReport
+            {
+                ScannedUtc = nowUtc,
+                RunningCount = 1,
+                Projects = new List<ProjectActivity>
+                {
+                    new ProjectActivity
+                    {
+                        SessionId = "narrow-root-01",
+                        ProjectName = "AGUsageOverlay_Monitor_Estrecho_Largo",
+                        TaskTitle = "Validación de recorte y pills a la derecha",
+                        CurrentAction = "Comprobando margen interno en ancho mínimo…",
+                        Client = "App",
+                        ModelDisplay = "Gemini Carbon (XHigh)",
+                        TierDisplay = "XHigh",
+                        Status = ProjectActivityStatus.Running,
+                        CompletedSteps = 3,
+                        TotalSteps = 7,
+                        StepCount = 42,
+                        SessionTokens = 1_240_000,
+                        LastActivityUtc = nowUtc.AddSeconds(-2),
+                        Agents = new List<AgentActivity>
+                        {
+                            new AgentActivity
+                            {
+                                SessionId = "narrow-root-01",
+                                IsSubagent = false,
+                                Label = "Orquestador Principal Extra Largo",
+                                Status = ProjectActivityStatus.Running,
+                                ModelDisplay = "Gemini Carbon",
+                                TierDisplay = "XHigh",
+                                LastActivityUtc = nowUtc.AddSeconds(-2),
+                            },
+                            new AgentActivity
+                            {
+                                SessionId = "ae3544ce-1122-3344-5566-778899aabbcc",
+                                ParentSessionId = "narrow-root-01",
+                                IsSubagent = true,
+                                Label = "ae3544ce",
+                                Status = ProjectActivityStatus.Running,
+                                ModelDisplay = "Gemini Neon",
+                                TierDisplay = "High",
+                                LastActivityUtc = nowUtc.AddSeconds(-3),
+                            },
+                            new AgentActivity
+                            {
+                                SessionId = "narrow-sub-02",
+                                ParentSessionId = "narrow-root-01",
+                                IsSubagent = true,
+                                Label = "Auditor Seguridad Ultra Detallado",
+                                Status = ProjectActivityStatus.Waiting,
+                                ModelDisplay = "Gemini Helium",
+                                TierDisplay = "Low",
+                                LastActivityUtc = nowUtc.AddSeconds(-4),
+                            },
+                        }
+                    }
+                }
+            };
+            return baseState;
+        }
+
+        private static UsageState BuildWaitingState(DateTime nowUtc)
+        {
+            var baseState = BuildDemoState(nowUtc);
+            baseState.UpdatedUtc = nowUtc.AddSeconds(-28);
+            baseState.QuotaRefreshing = false;
+            baseState.Activity = new ActivityReport
+            {
+                ScannedUtc = nowUtc,
+                RunningCount = 0,
+                Projects = new List<ProjectActivity>
+                {
+                    new ProjectActivity
+                    {
+                        SessionId = "wait-root-01",
+                        ProjectName = "Antigravity App",
+                        TaskTitle = "Esperando confirmación del usuario",
+                        CurrentAction = "Esperando tu respuesta o aprobación",
+                        Client = "App",
+                        ModelDisplay = "Claude Opus 5.5",
+                        Status = ProjectActivityStatus.Waiting,
+                        CompletedSteps = 4,
+                        TotalSteps = 6,
+                        StepCount = 15,
+                        SessionTokens = 415_000,
+                        LastActivityUtc = nowUtc.AddSeconds(-28),
+                        Agents = new List<AgentActivity>
+                        {
+                            new AgentActivity
+                            {
+                                SessionId = "wait-root-01",
+                                IsSubagent = false,
+                                Label = "Arquitecto Núcleo",
+                                Status = ProjectActivityStatus.Waiting,
+                                ModelDisplay = "Claude Opus 5.5",
+                                TierDisplay = "",
+                                LastActivityUtc = nowUtc.AddSeconds(-28),
+                            },
+                            new AgentActivity
+                            {
+                                SessionId = "deadbeef-0001-0002-0003-000000000001",
+                                ParentSessionId = "wait-root-01",
+                                IsSubagent = true,
+                                Label = "",
+                                Status = ProjectActivityStatus.Completed,
+                                ModelDisplay = "Gemini Helium",
+                                TierDisplay = "Low",
+                                LastActivityUtc = nowUtc.AddSeconds(-40),
+                            }
+                        }
+                    }
+                }
+            };
+            return baseState;
         }
 
         private static void RenderToFile(UsageState state, AppSettings settings, DateTime nowUtc, string path)
@@ -337,21 +497,46 @@ namespace AgUsage.Overlay
                             TaskTitle = "Monitor en tiempo real y progreso de tareas",
                             CurrentAction = "Ejecutando pruebas unitarias y QA visual…",
                             Client = "App",
-                            ModelDisplay = "Gemini Neon",
+                            ModelDisplay = "Gemini Neon (High)",
+                            TierDisplay = "High",
                             Status = ProjectActivityStatus.Running,
                             CompletedSteps = 4,
                             TotalSteps = 6,
                             StepCount = 19,
                             SessionTokens = 285_000,
                             LastActivityUtc = nowUtc.AddSeconds(-2),
+                            Agents = new List<AgentActivity>
+                            {
+                                new AgentActivity
+                                {
+                                    SessionId = "demo-active-01",
+                                    IsSubagent = false,
+                                    Label = "Agente principal",
+                                    Status = ProjectActivityStatus.Running,
+                                    ModelDisplay = "Gemini Neon",
+                                    TierDisplay = "High",
+                                    LastActivityUtc = nowUtc.AddSeconds(-2),
+                                },
+                                new AgentActivity
+                                {
+                                    SessionId = "ae3544ce-0001-0002-0003-000000000099",
+                                    ParentSessionId = "demo-active-01",
+                                    IsSubagent = true,
+                                    Label = "ae3544ce",
+                                    Status = ProjectActivityStatus.Running,
+                                    ModelDisplay = "Gemini Helium",
+                                    TierDisplay = "Low",
+                                    LastActivityUtc = nowUtc.AddSeconds(-3),
+                                }
+                            }
                         },
                         new ProjectActivity
                         {
                             SessionId = "demo-recent-02",
-                            ProjectName = "Fachada_MTY_SSG",
+                            ProjectName = "Antigravity App",
                             TaskTitle = "Cálculo de viento CFE y planos A3",
                             CurrentAction = "Tarea completada (5/5) · detenido",
-                            Client = "CLI",
+                            Client = "App",
                             ModelDisplay = "Gemini Helium",
                             Status = ProjectActivityStatus.Completed,
                             CompletedSteps = 5,

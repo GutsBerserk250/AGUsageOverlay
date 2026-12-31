@@ -168,7 +168,9 @@ namespace AgUsage.Core
             public string ProjectName = "";
             public bool HasRealProjectName;
             public string TaskTitle = "";
+            public string ExplicitTaskTitle = "";
             public string CurrentAction = "";
+            public string LastReadableAction = "";
             public string Client = "";
             public string BaseModelDisplay = "";
             public string TierDisplay = "";
@@ -374,14 +376,19 @@ namespace AgUsage.Core
             string baseModel, tier, fullModel;
             ResolveModelAndTier(brain, dbLatestModel, out baseModel, out tier, out fullModel);
 
+            string explicitTitle = FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "");
+            string lastReadableAction = FirstNonEmpty(brain.CurrentAction, meta != null ? meta.CurrentAction : "");
+
             return new RawSessionNode
             {
                 SessionId = sessionId,
                 ParentSessionId = brain.ParentSessionId ?? "",
                 ProjectName = Truncate(projName, 44),
                 HasRealProjectName = !string.IsNullOrEmpty(realProj),
-                TaskTitle = Truncate(FirstNonEmpty(brain.TaskTitle, meta != null ? meta.Title : "", ShortId(sessionId)), 72),
+                TaskTitle = Truncate(FirstNonEmpty(explicitTitle, ShortId(sessionId)), 72),
+                ExplicitTaskTitle = Truncate(explicitTitle, 72),
                 CurrentAction = Truncate(action, 88),
+                LastReadableAction = Truncate(lastReadableAction, 88),
                 Client = "App",
                 BaseModelDisplay = baseModel,
                 TierDisplay = tier,
@@ -467,13 +474,19 @@ namespace AgUsage.Core
                 ? realProj
                 : ("Antigravity " + (string.IsNullOrEmpty(c.Db.Client) ? "Local" : c.Db.Client));
 
-            string taskTitle = FirstNonEmpty(
+            string explicitTitle = FirstNonEmpty(
                 meta != null ? meta.Title : "",
                 brain != null ? brain.TaskTitle : "",
-                quick.TaskTitle,
+                quick.TaskTitle);
+            string taskTitle = FirstNonEmpty(
+                explicitTitle,
                 "Sesión " + ShortId(sid));
 
             string currentAction = ResolveActionText(status, brain, quick, meta, completed, total);
+            string lastReadableAction = FirstNonEmpty(
+                brain != null ? brain.CurrentAction : "",
+                quick.CurrentAction,
+                meta != null ? meta.CurrentAction : "");
 
             long sessTokens = 0;
             string dbLatestModel = "";
@@ -496,7 +509,9 @@ namespace AgUsage.Core
                 ProjectName = Truncate(projectName, 44),
                 HasRealProjectName = !string.IsNullOrEmpty(realProj),
                 TaskTitle = Truncate(taskTitle, 72),
+                ExplicitTaskTitle = Truncate(explicitTitle, 72),
                 CurrentAction = Truncate(currentAction, 88),
+                LastReadableAction = Truncate(lastReadableAction, 88),
                 Client = c.Db.Client ?? "",
                 BaseModelDisplay = baseModel,
                 TierDisplay = tier,
@@ -678,18 +693,59 @@ namespace AgUsage.Core
                 int totalStepCount = 0;
                 RawSessionNode progressSource = rootNode.TotalSteps > 0 ? rootNode : null;
 
+                var unnamedOrder = new List<RawSessionNode>(members);
+                unnamedOrder.Sort((a, b) => string.Compare(a.SessionId, b.SessionId, StringComparison.OrdinalIgnoreCase));
+                var fallbackNumbers = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                int nextSubNumber = 1;
+                for (int i = 0; i < unnamedOrder.Count; i++)
+                {
+                    var u = unnamedOrder[i];
+                    bool uIsSub = !string.Equals(u.SessionId, rootId, StringComparison.OrdinalIgnoreCase)
+                                  || !string.IsNullOrEmpty(u.ParentSessionId);
+                    if (!uIsSub) continue;
+                    string probe1 = AgentActivity.ResolveHumanLabel(
+                        u.ExplicitTaskTitle,
+                        u.SubagentRole,
+                        u.LastReadableAction,
+                        u.SessionId,
+                        isSubagent: true,
+                        subagentNumber: 1);
+                    string probe2 = AgentActivity.ResolveHumanLabel(
+                        u.ExplicitTaskTitle,
+                        u.SubagentRole,
+                        u.LastReadableAction,
+                        u.SessionId,
+                        isSubagent: true,
+                        subagentNumber: 2);
+                    if (probe1 == "Subagente #1" && probe2 == "Subagente #2")
+                    {
+                        fallbackNumbers[u.SessionId] = nextSubNumber++;
+                    }
+                }
+
                 for (int i = 0; i < members.Count; i++)
                 {
                     var m = members[i];
                     bool isSub = !string.Equals(m.SessionId, rootId, StringComparison.OrdinalIgnoreCase)
                                  || !string.IsNullOrEmpty(m.ParentSessionId);
+                    int subNum;
+                    if (!fallbackNumbers.TryGetValue(m.SessionId, out subNum))
+                        subNum = 1;
+
+                    string humanLabel = AgentActivity.ResolveHumanLabel(
+                        m.ExplicitTaskTitle,
+                        m.SubagentRole,
+                        m.LastReadableAction,
+                        m.SessionId,
+                        isSub,
+                        subNum);
 
                     agents.Add(new AgentActivity
                     {
                         SessionId = m.SessionId,
                         ParentSessionId = m.ParentSessionId ?? "",
                         IsSubagent = isSub,
-                        Label = FirstNonEmpty(m.SubagentRole, ShortId(m.SessionId)),
+                        Label = humanLabel,
                         Status = m.Status,
                         ModelDisplay = m.BaseModelDisplay ?? "",
                         TierDisplay = m.TierDisplay ?? "",

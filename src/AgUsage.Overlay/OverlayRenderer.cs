@@ -103,13 +103,14 @@ namespace AgUsage.Overlay
             if (dpiScale < 0.5f || dpiScale > 4f) dpiScale = 1f;
 
             float userScale = Math.Max(75, Math.Min(180, settings.ScalePercent)) / 100f;
-            float s = userScale * dpiScale;
+            float uiScale = AppSettings.ClampUiScale(settings.UiScale);
+            float s = userScale * uiScale * dpiScale;
             bool compact = settings.Compact;
 
-            int minPx = (int)Math.Round(MinLogicalWidth * dpiScale);
-            int maxPx = (int)Math.Round(MaxLogicalWidth * dpiScale);
+            int minPx = (int)Math.Round(MinLogicalWidth * dpiScale * uiScale);
+            int maxPx = (int)Math.Round(MaxLogicalWidth * dpiScale * uiScale);
             int width = settings.OverlayWidth > 0
-                ? (int)Math.Round(settings.OverlayWidth * dpiScale)
+                ? (int)Math.Round(settings.OverlayWidth * dpiScale * uiScale)
                 : (int)Math.Round(BaseWidth * s);
             width = Math.Max(minPx, Math.Min(maxPx, width));
 
@@ -185,7 +186,7 @@ namespace AgUsage.Overlay
                 ConfigureGraphics(g);
                 using (var fonts = new FontPack(s))
                 {
-                    float cornerR = Math.Min(12f * s, pillH / 2f - 1f);
+                    float cornerR = Math.Min(14f * s, pillH / 2f - 1f);
                     var bounds = new RectangleF(0.5f, 0.5f, width - 1f, pillH - 1f);
                     DrawCardBackground(g, bounds, cornerR, s);
 
@@ -307,7 +308,7 @@ namespace AgUsage.Overlay
         private static Color ResolveStatusColor(UsageState state)
         {
             if (state.Activity != null && state.Activity.RunningCount > 0) return LiveCyan;
-            if (state.QuotaRefreshing || state.TokensRefreshing) return BarAmber;
+            if (state.QuotaRefreshing) return BarAmber;
             if (state.Quota != null && state.Quota.Status == QuotaStatus.Ok) return BarGreen;
             if (state.Quota != null && state.Quota.Status == QuotaStatus.Unknown) return ColorOther;
             return BarRed;
@@ -381,10 +382,18 @@ namespace AgUsage.Overlay
             if (paint)
             {
                 DrawSectionLabel(g, "CUOTA", padX, y, f.Section);
-                string quotaRight = GetQuotaSectionTag(state.Quota, state.QuotaRefreshing);
+                string quotaRight = GetQuotaSectionTag(state.Quota);
                 if (!string.IsNullOrEmpty(quotaRight))
                 {
                     DrawRightText(g, quotaRight, padX + contentW, y + 0.5f * s, f.Tiny, TextMuted);
+                }
+                if (state.QuotaRefreshing)
+                {
+                    float lineY = y + secHdrH + 0.5f * s;
+                    using (var qLinePen = new Pen(Color.FromArgb(140, LiveCyan.R, LiveCyan.G, LiveCyan.B), 1f))
+                    {
+                        g.DrawLine(qLinePen, padX, lineY, padX + contentW, lineY);
+                    }
                 }
             }
             y += secHdrH + (compact ? 5f : 7f) * s;
@@ -559,11 +568,8 @@ namespace AgUsage.Overlay
                     }
                 }
 
-                // Top specular glass edge
-                using (var topPen = new Pen(Color.FromArgb(34, 255, 255, 255), 1f))
-                {
-                    g.DrawLine(topPen, bounds.X + radius, bounds.Y + 0.8f, bounds.Right - radius, bounds.Y + 0.8f);
-                }
+                // Top interior hairline highlight (1 px, alpha 22 white)
+                DrawTopHairline(g, bounds, radius, 22);
 
                 g.Restore(state);
 
@@ -702,7 +708,7 @@ namespace AgUsage.Overlay
             else
                 text = "Antigravity CLI v" + u.LatestAgyVersion + " detectado · revisa actualizaciones";
 
-            using (var path = RoundRect(rect, 6f * s))
+            using (var path = RoundRect(rect, Math.Min(rect.Height / 2f, 5f * s)))
             {
                 using (var bg = new SolidBrush(Color.FromArgb(hovered ? 46 : 28, accent.R, accent.G, accent.B)))
                     g.FillPath(bg, path);
@@ -762,11 +768,9 @@ namespace AgUsage.Overlay
             DrawWindowButton(g, minRectF, s, WindowGlyph.Minimize, hover == OverlayHoverTarget.Minimize);
             DrawWindowButton(g, closeRectF, s, WindowGlyph.Close, hover == OverlayHoverTarget.Close);
 
-            // Status dot + compact relative time to the left of buttons
+            // Status dot + unified freshness label to the left of buttons
             Color dotColor = ResolveStatusColor(state);
-            string statusText = (state.QuotaRefreshing || state.TokensRefreshing)
-                ? "actualizando…"
-                : FormatRelative(state.UpdatedUtc, nowUtc);
+            string statusText = UsageState.FormatFreshness(state, nowUtc);
 
             float statusRight = minRectF.X - 8f * s;
             var stSize = g.MeasureString(statusText, f.Tiny);
@@ -879,7 +883,7 @@ namespace AgUsage.Overlay
                 if (paint)
                 {
                     var rect = new RectangleF(x, y, w, idleH);
-                    using (var path = RoundRect(rect, 7f * s))
+                    using (var path = RoundRect(rect, 10f * s))
                     {
                         using (var br = new SolidBrush(CardSurface)) g.FillPath(br, path);
                         using (var pen = new Pen(CardBorder, 1f)) g.DrawPath(pen, path);
@@ -950,7 +954,8 @@ namespace AgUsage.Overlay
             ModelNames.SplitBaseAndTier(proj.ModelDisplay, out baseModel, out parsedTier);
             string tier = !string.IsNullOrEmpty(proj.TierDisplay) ? proj.TierDisplay : parsedTier;
             string sid = proj.SessionId ?? "";
-            string shortLabel = sid.Length > 8 ? sid.Substring(0, 8) : sid;
+            bool isSub = !string.IsNullOrEmpty(proj.ParentSessionId);
+            string humanLabel = AgentActivity.ResolveHumanLabel(proj.TaskTitle, "", proj.CurrentAction, sid, isSub, 1);
 
             return new List<AgentActivity>(1)
             {
@@ -958,8 +963,8 @@ namespace AgUsage.Overlay
                 {
                     SessionId = sid,
                     ParentSessionId = proj.ParentSessionId ?? "",
-                    IsSubagent = !string.IsNullOrEmpty(proj.ParentSessionId),
-                    Label = shortLabel,
+                    IsSubagent = isSub,
+                    Label = humanLabel,
                     Status = proj.Status,
                     ModelDisplay = baseModel,
                     TierDisplay = tier,
@@ -1017,7 +1022,9 @@ namespace AgUsage.Overlay
 
             Color accent = running ? LiveCyan : (completed ? BarGreen : (waiting ? BarAmber : ColorOther));
             var cardRect = new RectangleF(x, y, w, totalH);
-            using (var cp = RoundRect(cardRect, 9f * s))
+            const float cardRadiusBase = 10f;
+            float cardRadius = cardRadiusBase * s;
+            using (var cp = RoundRect(cardRect, cardRadius))
             {
                 Color bg = running
                     ? Color.FromArgb(20, 56, 189, 248)
@@ -1026,6 +1033,13 @@ namespace AgUsage.Overlay
                     ? Color.FromArgb(62, 56, 189, 248)
                     : (completed ? Color.FromArgb(48, 34, 197, 94) : (waiting ? Color.FromArgb(56, 245, 158, 11) : CardBorder));
                 using (var br = new SolidBrush(bg)) g.FillPath(br, cp);
+                if (running)
+                {
+                    var cardClip = g.Save();
+                    g.SetClip(cp, CombineMode.Intersect);
+                    DrawTopHairline(g, cardRect, cardRadius, 22);
+                    g.Restore(cardClip);
+                }
                 using (var pen = new Pen(border, 1f)) g.DrawPath(pen, cp);
             }
 
@@ -1082,9 +1096,7 @@ namespace AgUsage.Overlay
             float nameLeft = ix + dotD + 6.5f * s;
             float nameAvailW = Math.Max(40f, (ix + iw) - nameLeft - rightSz.Width - 8f * s);
 
-            string headerLabel = proj.ProjectName;
-            if (!string.IsNullOrEmpty(proj.Client))
-                headerLabel += " · " + proj.Client;
+            string headerLabel = ProjectActivity.FormatProjectHeader(proj.ProjectName, proj.Client);
 
             var nameRect = new RectangleF(nameLeft, cy, nameAvailW, row1H);
             using (var sf = new StringFormat(StringFormatFlags.NoWrap)
@@ -1200,9 +1212,17 @@ namespace AgUsage.Overlay
             if (agentsBlockH > 0)
             {
                 cy += (compact ? 3f : 4f) * s;
+                int subOrdinal = 0;
                 for (int i = 0; i < shownAgentItems; i++)
                 {
-                    DrawCompactAgentRow(g, ix, cy, iw, agentRowH, s, agents[i], f);
+                    var ag = agents[i];
+                    int rowSubNum = 1;
+                    if (ag != null && ag.IsSubagent && AgentActivity.LooksLikeRawId(ag.Label, ag.SessionId))
+                    {
+                        subOrdinal++;
+                        rowSubNum = subOrdinal;
+                    }
+                    DrawCompactAgentRow(g, x, cy, w, agentRowH, s, ag, rowSubNum, f);
                     cy += agentRowH;
                     if (i < shownAgentItems - 1 || hiddenAgents > 0)
                         cy += agentRowGap;
@@ -1236,15 +1256,23 @@ namespace AgUsage.Overlay
             float h,
             float s,
             AgentActivity agent,
+            int subagentNumber,
             FontPack f)
         {
             if (agent == null)
                 return;
 
+            // Strict card horizontal padding
+            float padIzq = 10f * s;
+            float padDer = 10f * s;
+            float innerLeft = x + padIzq;
+            float rightEdge = x + w - padDer - 0.5f;
+            float innerW = Math.Max(20f * s, rightEdge - innerLeft);
+
             // Prefix ("P" for parent, "└" for subagent)
             string prefix = agent.IsSubagent ? "└" : "P";
             float prefixW = 10f * s;
-            var pRect = new RectangleF(x, y, prefixW, h);
+            var pRect = new RectangleF(innerLeft, y, prefixW, h);
             using (var sf = new StringFormat(StringFormatFlags.NoWrap)
             {
                 Alignment = StringAlignment.Center,
@@ -1257,7 +1285,7 @@ namespace AgUsage.Overlay
 
             // Status dot (cyan Running, amber Waiting, green/neutral Completed/Idle)
             float dotD = 5.2f * s;
-            float dotX = x + prefixW + 1.5f * s;
+            float dotX = innerLeft + prefixW + 1.5f * s;
             float dotY = y + (h - dotD) / 2f;
             Color dotColor = agent.Status == ProjectActivityStatus.Running ? LiveCyan
                            : agent.Status == ProjectActivityStatus.Waiting ? BarAmber
@@ -1265,87 +1293,138 @@ namespace AgUsage.Overlay
                            : ColorOther;
             DrawDot(g, dotColor, dotX, dotY, dotD);
 
-            float rightCursor = x + w;
-            float pillGap = 3f * s;
+            // Right-to-left reservation: padDer -> tier pill -> gap 6*s -> model chip -> gap 8*s -> agent name
+            float tierGap = 6f * s;
+            float labelGap = 8f * s;
+            float labelX = dotX + dotD + 4.5f * s;
+            float minLabelW = 24f * s;
+
             float chipH = Math.Min(h - 1f * s, 12f * s);
             float chipY = y + (h - chipH) / 2f;
 
-            // Optional tier pill (ONLY when TierDisplay is non-empty; never invent a tier)
-            if (!string.IsNullOrWhiteSpace(agent.TierDisplay))
+            bool hasTier = !string.IsNullOrWhiteSpace(agent.TierDisplay);
+            bool hasModel = !string.IsNullOrWhiteSpace(agent.ModelDisplay);
+            string tierText = hasTier ? agent.TierDisplay.Trim() : "";
+            string modelText = hasModel ? agent.ModelDisplay.Trim() : "";
+
+            float availSpan = Math.Max(0f, rightEdge - labelX);
+            float cursor = rightEdge;
+            float tierX = 0f, tierW = 0f;
+            float modelX = 0f, modelW = 0f;
+
+            if (hasTier)
             {
-                Color tierTxt, tierBg, tierBorder;
-                ResolveTierColors(agent.TierDisplay, out tierTxt, out tierBg, out tierBorder);
-                float maxTierW = Math.Max(28f * s, w * 0.24f);
-                float tw = DrawMiniChip(g, agent.TierDisplay.Trim(), rightCursor, chipY, chipH, maxTierW, f.TinyCaps, tierTxt, tierBg, tierBorder, s, alignRight: true);
-                rightCursor -= tw + pillGap;
+                float tierNatural = MeasureMiniChipWidth(g, tierText, f.TinyCaps, s);
+                float maxTierW = Math.Max(52f * s, innerW * 0.30f);
+                float minModelReserve = hasModel ? (tierGap + 34f * s) : 0f;
+                float rowCapForTier = Math.Max(20f * s, availSpan - minModelReserve - labelGap - minLabelW);
+                tierW = Math.Min(Math.Min(tierNatural, maxTierW), rowCapForTier);
+                tierX = cursor - tierW;
+                cursor = tierX;
             }
 
-            // Model chip (when model is known)
-            if (!string.IsNullOrWhiteSpace(agent.ModelDisplay))
+            if (hasModel)
             {
-                Color famCol = FamilyColor(ModelNames.FamilyOf(agent.ModelDisplay));
-                float maxModelW = Math.Max(46f * s, w * 0.42f);
-                float mw = DrawMiniChip(
+                if (hasTier)
+                    cursor -= tierGap;
+                float modelNatural = MeasureMiniChipWidth(g, modelText, f.TinyCaps, s);
+                float maxModelW = Math.Max(46f * s, innerW * 0.44f);
+                float rowCapForModel = Math.Max(24f * s, (cursor - labelX) - labelGap - minLabelW);
+                modelW = Math.Min(Math.Min(modelNatural, maxModelW), rowCapForModel);
+                modelX = cursor - modelW;
+                cursor = modelX;
+            }
+
+            if (hasTier || hasModel)
+            {
+                cursor -= labelGap;
+            }
+
+            // Draw tier pill strictly inside [tierX, rightEdge]
+            if (hasTier && tierW > 4f)
+            {
+                Color tierTxt, tierBg, tierBorder;
+                ResolveTierColors(tierText, out tierTxt, out tierBg, out tierBorder);
+                DrawMiniChipExact(g, tierText, tierX, chipY, tierW, chipH, f.TinyCaps, tierTxt, tierBg, tierBorder, s);
+            }
+
+            // Draw model chip strictly inside [modelX, tierX - tierGap]
+            if (hasModel && modelW > 4f)
+            {
+                string canonicalBase, unusedTier;
+                ModelNames.SplitBaseAndTier(modelText, out canonicalBase, out unusedTier);
+                string chipModel = !string.IsNullOrEmpty(canonicalBase) ? canonicalBase : modelText;
+                Color famCol = FamilyColor(ModelNames.FamilyOf(modelText));
+                DrawMiniChipExact(
                     g,
-                    agent.ModelDisplay.Trim(),
-                    rightCursor,
+                    chipModel,
+                    modelX,
                     chipY,
+                    modelW,
                     chipH,
-                    maxModelW,
                     f.TinyCaps,
                     Lighten(famCol, 0.35f),
                     Color.FromArgb(24, famCol.R, famCol.G, famCol.B),
                     Color.FromArgb(68, famCol.R, famCol.G, famCol.B),
-                    s,
-                    alignRight: true);
-                rightCursor -= mw + pillGap;
+                    s);
             }
 
-            // Short agent label in remaining space on the left
-            float labelX = dotX + dotD + 4.5f * s;
-            float labelW = Math.Max(16f * s, rightCursor - labelX - 2f * s);
-            string label = !string.IsNullOrWhiteSpace(agent.Label) ? agent.Label.Trim() : agent.SessionId;
-            var labelRect = new RectangleF(labelX, y, labelW, h);
-            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            // Assign exact remaining width to agent label with EllipsisCharacter + NoWrap
+            float labelW = Math.Max(0f, cursor - labelX);
+            if (labelW > 2f)
             {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.EllipsisCharacter,
-            })
-            using (var lbr = new SolidBrush(agent.IsRunning ? TextPrimary : TextSecondary))
-            {
-                g.DrawString(label, f.Tiny, lbr, labelRect, sf);
+                string label = AgentActivity.ResolveDisplayLabel(agent, subagentNumber);
+                var labelRect = new RectangleF(labelX, y, labelW, h);
+                using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    Trimming = StringTrimming.EllipsisCharacter,
+                })
+                using (var lbr = new SolidBrush(agent.IsRunning ? TextPrimary : TextSecondary))
+                {
+                    g.DrawString(label, f.Tiny, lbr, labelRect, sf);
+                }
             }
         }
 
-        private static float DrawMiniChip(
+        private static float MeasureMiniChipWidth(Graphics g, string text, Font font, float s)
+        {
+            float padX = 4.5f * s;
+            using (var sf = new StringFormat(StringFormatFlags.NoWrap)
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+            })
+            {
+                var measured = g.MeasureString(text, font, int.MaxValue, sf);
+                float chipW = (float)Math.Ceiling(measured.Width) + padX * 2f;
+                return Math.Max(18f * s, chipW);
+            }
+        }
+
+        private static void DrawMiniChipExact(
             Graphics g,
             string text,
-            float anchorX,
+            float px,
             float y,
+            float chipW,
             float h,
-            float maxWidth,
             Font font,
             Color textColor,
             Color bgColor,
             Color borderColor,
-            float s,
-            bool alignRight)
+            float s)
         {
-            float padX = 4f * s;
-            var measured = g.MeasureString(text, font);
-            float chipW = Math.Min(maxWidth, measured.Width + padX * 2f);
-            if (chipW < 14f * s) chipW = 14f * s;
-            float px = alignRight ? anchorX - chipW : anchorX;
-
+            float padX = 4.5f * s;
             var rect = new RectangleF(px, y, chipW, h);
-            using (var path = RoundRect(rect, Math.Min(h / 2f, 4f * s)))
+            using (var path = RoundRect(rect, Math.Min(h / 2f, 5f * s)))
             {
                 using (var bg = new SolidBrush(bgColor)) g.FillPath(bg, path);
                 using (var pen = new Pen(borderColor, 1f)) g.DrawPath(pen, path);
             }
 
-            var textRect = new RectangleF(px + padX * 0.65f, y, Math.Max(4f, chipW - padX * 1.3f), h);
+            var textRect = new RectangleF(px + padX * 0.55f, y, Math.Max(4f, chipW - padX * 1.1f), h);
             using (var sf = new StringFormat(StringFormatFlags.NoWrap)
             {
                 Alignment = StringAlignment.Center,
@@ -1356,7 +1435,6 @@ namespace AgUsage.Overlay
             {
                 g.DrawString(text, font, br, textRect, sf);
             }
-            return chipW;
         }
 
         private static void ResolveTierColors(string tier, out Color textColor, out Color bgColor, out Color borderColor)
@@ -1415,7 +1493,7 @@ namespace AgUsage.Overlay
 
             Color famColor = FamilyColor(grp.Family);
             var cardRect = new RectangleF(x, y, w, totalH);
-            using (var cp = RoundRect(cardRect, 9f * s))
+            using (var cp = RoundRect(cardRect, 10f * s))
             {
                 using (var cbr = new SolidBrush(CardSurface)) g.FillPath(cbr, cp);
                 using (var cpen = new Pen(CardBorder, 1f)) g.DrawPath(cpen, cp);
@@ -1481,19 +1559,15 @@ namespace AgUsage.Overlay
                 double used = Math.Max(0, Math.Min(1, 1.0 - rem));
                 Color barColor = UsageBarColor(used);
 
-                string usedStr = Fmt.Percent(used) + " usado";
                 Color usedTxtColor = used >= 0.70 ? Lighten(barColor, 0.2f) : TextPrimary;
-                DrawRightText(g, usedStr, x + w, y, f.SmallBold, usedTxtColor);
+                DrawTabularNumber(g, Fmt.Percent(used), x + w, y, f.SmallBold, usedTxtColor, s, alignRight: true, trailingSuffix: " usado");
 
                 float barY = y + 15f * s;
                 float barH = 6f * s;
                 DrawProgressBar(g, x, barY, w, barH, (float)used, barColor, TrackColor);
 
                 float metaY = barY + barH + 2.5f * s;
-                using (var mbr = new SolidBrush(TextMuted))
-                {
-                    g.DrawString(Fmt.Percent(rem) + " rest.", f.Tiny, mbr, x, metaY);
-                }
+                DrawTabularNumber(g, Fmt.Percent(rem), x, metaY, f.Tiny, TextMuted, s, alignRight: false, trailingSuffix: " rest.");
 
                 if (b.ResetTimeUtc.HasValue)
                 {
@@ -1549,8 +1623,15 @@ namespace AgUsage.Overlay
                 float barH = 5f * s;
                 DrawProgressBar(g, barX, y + (h - barH) / 2f, barW, barH, (float)used, barColor, TrackColor);
 
-                DrawRightText(g, Fmt.Percent(used), x + w - resetW - gap, y + 1.5f * s, f.TinyBold,
-                    used >= 0.70 ? Lighten(barColor, 0.2f) : TextPrimary);
+                DrawTabularNumber(
+                    g,
+                    Fmt.Percent(used),
+                    x + w - resetW - gap,
+                    y + 1.5f * s,
+                    f.TinyBold,
+                    used >= 0.70 ? Lighten(barColor, 0.2f) : TextPrimary,
+                    s,
+                    alignRight: true);
 
                 if (b.ResetTimeUtc.HasValue)
                 {
@@ -1602,7 +1683,9 @@ namespace AgUsage.Overlay
                 g.DrawString(totalText, compact ? f.SmallBold : f.BodyBold, tbr, x + w - totSize.Width, y);
             }
 
-            string display = !string.IsNullOrWhiteSpace(m.DisplayName) ? m.DisplayName : m.Model;
+            string display = m.Model == "others"
+                ? (!string.IsNullOrWhiteSpace(m.DisplayName) ? m.DisplayName : "Otros modelos")
+                : (!string.IsNullOrWhiteSpace(m.DisplayName) ? m.DisplayName : ModelNames.UnifiedDisplay(m.Model));
             float nameX = x + dotD + 6.5f * s;
             float nameW = Math.Max(40f, w - dotD - 6.5f * s - totSize.Width - 8f * s);
             using (var nbr = new SolidBrush(TextPrimary))
@@ -1665,7 +1748,7 @@ namespace AgUsage.Overlay
             if (!paint) return h;
 
             var rect = new RectangleF(x, y, w, h);
-            using (var rp = RoundRect(rect, 9f * s))
+            using (var rp = RoundRect(rect, 10f * s))
             {
                 using (var bg = new SolidBrush(Color.FromArgb(20, accent.R, accent.G, accent.B)))
                     g.FillPath(bg, rp);
@@ -1706,14 +1789,169 @@ namespace AgUsage.Overlay
                 using (var bpen = new Pen(border, 1f)) g.DrawPath(bpen, path);
             }
 
-            float padX = 9f * s;
+            float padX = 8f * s;
             float ly = y + (compact ? 5f : 6f) * s;
             using (var lbr = new SolidBrush(TextMuted))
                 g.DrawString(label, f.TinyCaps, lbr, x + padX, ly);
 
             float vy = y + (compact ? 17f : 20f) * s;
-            using (var vbr = new SolidBrush(TextPrimary))
-                g.DrawString(value, compact ? f.BodyBold : f.StatValue, vbr, x + padX, vy);
+            DrawTabularNumber(
+                g,
+                value,
+                x + w - padX,
+                vy,
+                compact ? f.BodyBold : f.StatValue,
+                TextPrimary,
+                s,
+                alignRight: true,
+                maxWidth: Math.Max(20f, w - padX * 2f));
+        }
+
+        private static void DrawTopHairline(Graphics g, RectangleF bounds, float radius, int alpha)
+        {
+            float inset = Math.Min(radius, bounds.Width / 2f);
+            float x1 = bounds.X + inset;
+            float x2 = bounds.Right - inset;
+            if (x2 <= x1)
+                return;
+            using (var topPen = new Pen(Color.FromArgb(alpha, 255, 255, 255), 1f))
+            {
+                g.DrawLine(topPen, x1, bounds.Y + 1f, x2, bounds.Y + 1f);
+            }
+        }
+
+        /// <summary>
+        /// Emulates tabular numerals in GDI+ by placing every digit ('0'..'9') inside a fixed
+        /// cell of width <c>maxDigitWidth</c> (right-aligned inside the cell) and separating
+        /// trailing units (M, K, B, %) with a constant <c>3f * s</c> gap.
+        /// </summary>
+        private static float DrawTabularNumber(
+            Graphics g,
+            string rawValue,
+            float anchorX,
+            float y,
+            Font font,
+            Color color,
+            float s,
+            bool alignRight,
+            string trailingSuffix = null,
+            float maxWidth = 0f)
+        {
+            if (string.IsNullOrEmpty(rawValue))
+                return 0f;
+
+            string numberPart;
+            string unitPart;
+            SplitNumberAndUnit(rawValue, out numberPart, out unitPart);
+            float unitGap = !string.IsNullOrEmpty(unitPart) ? 3f * s : 0f;
+
+            using (var typoSf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            using (var cellSf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            using (var brush = new SolidBrush(color))
+            {
+                typoSf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
+                typoSf.Alignment = StringAlignment.Near;
+                typoSf.LineAlignment = StringAlignment.Near;
+
+                cellSf.FormatFlags |= StringFormatFlags.NoWrap;
+                cellSf.Alignment = StringAlignment.Far;
+                cellSf.LineAlignment = StringAlignment.Near;
+
+                float maxDigitW = 0f;
+                for (int d = 0; d <= 9; d++)
+                {
+                    float dw = g.MeasureString(d.ToString(), font, PointF.Empty, typoSf).Width;
+                    if (dw > maxDigitW) maxDigitW = dw;
+                }
+                maxDigitW = (float)Math.Ceiling(maxDigitW);
+                float lineH = Math.Max(font.GetHeight(g) + 2f, 10f * s);
+
+                var widths = new float[numberPart.Length];
+                float numTotalW = 0f;
+                for (int i = 0; i < numberPart.Length; i++)
+                {
+                    char ch = numberPart[i];
+                    if (ch >= '0' && ch <= '9')
+                    {
+                        widths[i] = maxDigitW;
+                    }
+                    else
+                    {
+                        float cw = g.MeasureString(ch.ToString(), font, PointF.Empty, typoSf).Width;
+                        widths[i] = ch == '.' || ch == ',' ? Math.Max(2.5f * s, cw) : cw;
+                    }
+                    numTotalW += widths[i];
+                }
+
+                float unitW = !string.IsNullOrEmpty(unitPart)
+                    ? g.MeasureString(unitPart, font, PointF.Empty, typoSf).Width
+                    : 0f;
+                float suffixW = !string.IsNullOrEmpty(trailingSuffix)
+                    ? g.MeasureString(trailingSuffix, font, PointF.Empty, typoSf).Width
+                    : 0f;
+
+                float totalW = numTotalW + unitGap + unitW + suffixW;
+                float startX = alignRight ? anchorX - totalW : anchorX;
+                if (alignRight && maxWidth > 0f && totalW > maxWidth)
+                {
+                    startX = anchorX - maxWidth;
+                }
+
+                float cursorX = startX;
+                for (int i = 0; i < numberPart.Length; i++)
+                {
+                    char ch = numberPart[i];
+                    float cw = widths[i];
+                    if (ch >= '0' && ch <= '9')
+                    {
+                        g.DrawString(ch.ToString(), font, brush, new RectangleF(cursorX, y, cw, lineH), cellSf);
+                    }
+                    else
+                    {
+                        g.DrawString(ch.ToString(), font, brush, new RectangleF(cursorX, y, cw + 2f, lineH), typoSf);
+                    }
+                    cursorX += cw;
+                }
+
+                if (!string.IsNullOrEmpty(unitPart))
+                {
+                    cursorX += unitGap;
+                    g.DrawString(unitPart, font, brush, new RectangleF(cursorX, y, unitW + 4f, lineH), typoSf);
+                    cursorX += unitW;
+                }
+
+                if (!string.IsNullOrEmpty(trailingSuffix))
+                {
+                    g.DrawString(trailingSuffix, font, brush, new RectangleF(cursorX, y, suffixW + 4f, lineH), typoSf);
+                }
+
+                return totalW;
+            }
+        }
+
+        private static void SplitNumberAndUnit(string rawValue, out string numberPart, out string unitPart)
+        {
+            numberPart = "";
+            unitPart = "";
+            if (string.IsNullOrWhiteSpace(rawValue))
+                return;
+
+            string trimmed = rawValue.Trim();
+            int end = trimmed.Length - 1;
+            while (end >= 0 && (trimmed[end] == 'M' || trimmed[end] == 'K' || trimmed[end] == 'B' || trimmed[end] == '%'))
+            {
+                end--;
+            }
+
+            if (end < trimmed.Length - 1)
+            {
+                unitPart = trimmed.Substring(end + 1).Trim();
+                numberPart = trimmed.Substring(0, end + 1).Trim();
+            }
+            else
+            {
+                numberPart = trimmed;
+            }
         }
 
         private static void DrawDot(Graphics g, Color color, float x, float y, float diameter)
@@ -1785,7 +2023,7 @@ namespace AgUsage.Overlay
             float ph = sz.Height + padY * 2f;
             float px = alignRight ? anchorX - pw : anchorX;
             var rect = new RectangleF(px, y, pw, ph);
-            using (var path = RoundRect(rect, ph / 2f))
+            using (var path = RoundRect(rect, Math.Min(ph / 2f, 5f * s)))
             {
                 using (var bg = new SolidBrush(bgColor)) g.FillPath(bg, path);
                 using (var pen = new Pen(borderColor, 1f)) g.DrawPath(pen, path);
@@ -1831,8 +2069,39 @@ namespace AgUsage.Overlay
             if (report == null || report.Models == null || report.Models.Count == 0)
                 return result;
 
-            var sorted = report.Models
-                .Where(m => m != null && m.TotalTokens > 0)
+            var mergedByDisplay = new Dictionary<string, ModelTokenTotals>(StringComparer.OrdinalIgnoreCase);
+            var ordered = new List<ModelTokenTotals>();
+            for (int i = 0; i < report.Models.Count; i++)
+            {
+                var src = report.Models[i];
+                if (src == null || src.TotalTokens <= 0)
+                    continue;
+                string raw = !string.IsNullOrWhiteSpace(src.Model) ? src.Model : src.DisplayName;
+                string normModel = ModelNames.Normalize(raw, null);
+                string unified = ModelNames.UnifiedDisplay(raw);
+                ModelTokenTotals agg;
+                if (!mergedByDisplay.TryGetValue(unified, out agg))
+                {
+                    agg = new ModelTokenTotals
+                    {
+                        Model = normModel,
+                        DisplayName = unified,
+                        Family = ModelNames.FamilyOf(normModel),
+                        LastUsedUtc = src.LastUsedUtc,
+                    };
+                    mergedByDisplay[unified] = agg;
+                    ordered.Add(agg);
+                }
+                agg.InputTokens += src.InputTokens;
+                agg.OutputTokens += src.OutputTokens;
+                agg.ReasoningTokens += src.ReasoningTokens;
+                agg.CacheReadTokens += src.CacheReadTokens;
+                agg.CacheCreationTokens += src.CacheCreationTokens;
+                agg.Requests += src.Requests;
+                if (src.LastUsedUtc > agg.LastUsedUtc) agg.LastUsedUtc = src.LastUsedUtc;
+            }
+
+            var sorted = ordered
                 .OrderByDescending(m => m.TotalTokens)
                 .ToList();
 
@@ -1893,9 +2162,8 @@ namespace AgUsage.Overlay
             return "Límite";
         }
 
-        private static string GetQuotaSectionTag(QuotaSnapshot q, bool refreshing)
+        private static string GetQuotaSectionTag(QuotaSnapshot q)
         {
-            if (refreshing) return "actualizando…";
             if (q == null) return "";
             if (q.Status == QuotaStatus.Ok) return "";
             if (q.Status == QuotaStatus.CliNotInstalled) return "agy no instalado";

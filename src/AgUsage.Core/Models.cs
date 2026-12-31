@@ -180,6 +180,164 @@ namespace AgUsage.Core
         public DateTime LastActivityUtc { get; set; }
 
         public bool IsRunning => Status == ProjectActivityStatus.Running;
+
+        /// <summary>
+        /// Returns true when <paramref name="value"/> looks like a raw session UUID, hex hash,
+        /// or fallback "Sesión &lt;hex&gt;" identifier rather than a human-readable label.
+        /// </summary>
+        public static bool LooksLikeRawId(string value, string sessionId = null)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return true;
+
+            string t = value.Trim();
+            if (t.Equals("local", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (t.StartsWith("Sesión ", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("Sesion ", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = t.Substring(7).Trim();
+                if (LooksLikeHexOrUuid(rest, sessionId))
+                    return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                string sid = sessionId.Trim();
+                if (string.Equals(t, sid, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (t.Length >= 6 && sid.StartsWith(t, StringComparison.OrdinalIgnoreCase) && LooksLikeHexOrUuid(t, sid))
+                    return true;
+            }
+
+            return LooksLikeHexOrUuid(t, null);
+        }
+
+        private static bool LooksLikeHexOrUuid(string text, string sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return true;
+
+            string s = text.Trim();
+            if (s.IndexOf(' ') >= 0)
+                return false;
+
+            // Standard UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
+            if (s.Length == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-')
+            {
+                bool uuidHex = true;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    if (i == 8 || i == 13 || i == 18 || i == 23) continue;
+                    if (!IsHexChar(s[i])) { uuidHex = false; break; }
+                }
+                if (uuidHex)
+                    return true;
+            }
+
+            // Pure hex id (e.g. "ae3544ce", "1234567890ab")
+            int hexCount = 0;
+            bool hasDigit = false;
+            bool allHexOrDash = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '-') continue;
+                if (!IsHexChar(c)) { allHexOrDash = false; break; }
+                hexCount++;
+                if (c >= '0' && c <= '9') hasDigit = true;
+            }
+            if (allHexOrDash && ((hexCount >= 6 && hasDigit) || hexCount >= 8))
+                return true;
+
+            // Prefix of an explicit UUID-like session id
+            if (!string.IsNullOrWhiteSpace(sessionId) && s.Length >= 6 &&
+                sessionId.Trim().StartsWith(s, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsHexChar(char c)
+        {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        }
+
+        private static bool IsGenericActionFallback(string action)
+        {
+            if (string.IsNullOrWhiteSpace(action))
+                return true;
+            string a = action.Trim();
+            return a.StartsWith("Detenido", StringComparison.OrdinalIgnoreCase)
+                || a.StartsWith("Tarea finalizada", StringComparison.OrdinalIgnoreCase)
+                || a.StartsWith("Tarea completada", StringComparison.OrdinalIgnoreCase)
+                || a.StartsWith("Procesando paso", StringComparison.OrdinalIgnoreCase)
+                || a.StartsWith("Esperando tu respuesta", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string CleanReadableAction(string action)
+        {
+            if (string.IsNullOrWhiteSpace(action))
+                return "";
+            string a = action.Trim().TrimEnd('…', '.').Trim();
+            return a.Length <= 36 ? a : a.Substring(0, 35) + "…";
+        }
+
+        /// <summary>
+        /// Deterministic human-readable agent label resolution:
+        /// explicit title -&gt; role/specialist -&gt; readable last tool/action -&gt; "Subagente #N" (or "Agente principal").
+        /// Never returns a raw hex hash / SessionId.
+        /// </summary>
+        public static string ResolveHumanLabel(
+            string explicitTitle,
+            string role,
+            string lastAction,
+            string sessionId,
+            bool isSubagent,
+            int subagentNumber)
+        {
+            if (!LooksLikeRawId(explicitTitle, sessionId))
+            {
+                string t = explicitTitle.Trim();
+                return t.Length <= 40 ? t : t.Substring(0, 39) + "…";
+            }
+
+            if (!LooksLikeRawId(role, sessionId))
+            {
+                string r = role.Trim();
+                return r.Length <= 36 ? r : r.Substring(0, 35) + "…";
+            }
+
+            if (!IsGenericActionFallback(lastAction) && !LooksLikeRawId(lastAction, sessionId))
+            {
+                string act = CleanReadableAction(lastAction);
+                if (!string.IsNullOrEmpty(act))
+                    return act;
+            }
+
+            if (!isSubagent)
+                return "Agente principal";
+
+            int n = subagentNumber > 0 ? subagentNumber : 1;
+            return "Subagente #" + n;
+        }
+
+        /// <summary>
+        /// Safe display label for an existing AgentActivity instance, preventing raw SessionId leakage.
+        /// </summary>
+        public static string ResolveDisplayLabel(AgentActivity agent, int subagentNumber)
+        {
+            if (agent == null)
+                return "Subagente #" + (subagentNumber > 0 ? subagentNumber : 1);
+
+            if (!LooksLikeRawId(agent.Label, agent.SessionId))
+                return agent.Label.Trim();
+
+            return ResolveHumanLabel(null, null, null, agent.SessionId, agent.IsSubagent, subagentNumber);
+        }
     }
 
     /// <summary>Live status and task progress of a local Antigravity project/conversation.</summary>
@@ -215,6 +373,29 @@ namespace AgUsage.Core
         public double? ProgressFraction => TotalSteps > 0
             ? Math.Max(0.0, Math.Min(1.0, (double)CompletedSteps / TotalSteps))
             : (double?)null;
+
+        /// <summary>
+        /// Formats the project card header as "ProjectName · Client", omitting a redundant
+        /// "· App" suffix when the project name already ends with "App" (case/whitespace-insensitive).
+        /// </summary>
+        public static string FormatProjectHeader(string projectName, string client)
+        {
+            string proj = (projectName ?? "").Trim();
+            string cli = (client ?? "").Trim();
+
+            if (string.IsNullOrEmpty(proj))
+                return cli;
+            if (string.IsNullOrEmpty(cli))
+                return proj;
+
+            if (cli.Equals("App", StringComparison.OrdinalIgnoreCase) &&
+                proj.EndsWith("App", StringComparison.OrdinalIgnoreCase))
+            {
+                return proj;
+            }
+
+            return proj + " · " + cli;
+        }
     }
 
     public sealed class ActivityReport
@@ -256,6 +437,32 @@ namespace AgUsage.Core
         public bool QuotaRefreshing { get; set; }
         public bool TokensRefreshing { get; set; }
         public DateTime UpdatedUtc { get; set; }
+
+        /// <summary>
+        /// Unified header freshness label:
+        /// "Actualizando cuota" strictly while QuotaRefreshing is true,
+        /// "En vivo" when data is &lt; 15 s old, otherwise "Hace Xs" / "Hace Xm" / "Hace Xh" / "Hace Xd".
+        /// </summary>
+        public static string FormatFreshness(UsageState state, DateTime nowUtc)
+        {
+            if (state != null && state.QuotaRefreshing)
+                return "Actualizando cuota";
+
+            DateTime updatedUtc = state != null ? state.UpdatedUtc : default(DateTime);
+            if (updatedUtc == default(DateTime))
+                return "Sin actualizar";
+
+            TimeSpan d = nowUtc - updatedUtc;
+            if (d.TotalSeconds < 15.0)
+                return "En vivo";
+            if (d.TotalSeconds < 60.0)
+                return "Hace " + (int)Math.Floor(d.TotalSeconds) + "s";
+            if (d.TotalMinutes < 60.0)
+                return "Hace " + (int)Math.Floor(d.TotalMinutes) + "m";
+            if (d.TotalHours < 24.0)
+                return "Hace " + (int)Math.Floor(d.TotalHours) + "h";
+            return "Hace " + (int)Math.Floor(d.TotalDays) + "d";
+        }
     }
 
     public enum HotkeyMode
@@ -290,6 +497,20 @@ namespace AgUsage.Core
         public int OpacityPercent { get; set; } = 92;
         /// <summary>Scale 75..180 (%).</summary>
         public int ScalePercent { get; set; } = 100;
+        public const float DefaultUiScale = 1.0f;
+        public const float MinUiScale = 0.85f;
+        public const float MaxUiScale = 1.25f;
+        /// <summary>Optional fine UI scale multiplier (0.85..1.25, default 1.0).</summary>
+        public float UiScale { get; set; } = DefaultUiScale;
+
+        public static float ClampUiScale(float value)
+        {
+            if (float.IsNaN(value) || float.IsInfinity(value) || value <= 0f)
+                return DefaultUiScale;
+            if (value < MinUiScale) return MinUiScale;
+            if (value > MaxUiScale) return MaxUiScale;
+            return value;
+        }
         public bool ClickThrough { get; set; } = false;
         public bool Minimized { get; set; } = false;
         public bool ShowProjectActivity { get; set; } = true;

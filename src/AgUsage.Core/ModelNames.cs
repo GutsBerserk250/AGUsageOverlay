@@ -555,6 +555,21 @@ namespace AgUsage.Core
             }
         }
 
+        /// <summary>
+        /// Formats a raw model identifier or display string into the unified canonical display name
+        /// shared by the upper project cards and the lower weekly token list.
+        /// </summary>
+        public static string UnifiedDisplay(string rawOrDisplay)
+        {
+            string baseModel, tier;
+            SplitBaseAndTier(rawOrDisplay, out baseModel, out tier);
+            if (string.IsNullOrEmpty(baseModel))
+                return "Modelo desconocido";
+            return !string.IsNullOrEmpty(tier)
+                ? baseModel + " (" + tier + ")"
+                : baseModel;
+        }
+
         public static string Display(string normalized)
         {
             if (string.IsNullOrWhiteSpace(normalized))

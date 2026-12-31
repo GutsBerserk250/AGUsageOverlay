@@ -41,6 +41,7 @@ namespace AgUsage.Core
                 s.OverlayWidth = rawWidth <= 0 ? 0 : ClampInt(rawWidth, 260, 680);
                 s.OpacityPercent = ClampInt(ReadInt(dict, "OpacityPercent", defaults.OpacityPercent), 40, 100);
                 s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 75, 180);
+                s.UiScale = AppSettings.ClampUiScale(ReadFloat(dict, "UiScale", defaults.UiScale));
                 s.ClickThrough = ReadBool(dict, "ClickThrough", defaults.ClickThrough);
                 s.Minimized = ReadBool(dict, "Minimized", defaults.Minimized);
                 s.ShowProjectActivity = ReadBool(dict, "ShowProjectActivity", defaults.ShowProjectActivity);
@@ -99,6 +100,7 @@ namespace AgUsage.Core
                     { "OverlayWidth", clampedWidth },
                     { "OpacityPercent", ClampInt(s.OpacityPercent, 40, 100) },
                     { "ScalePercent", ClampInt(s.ScalePercent, 75, 180) },
+                    { "UiScale", AppSettings.ClampUiScale(s.UiScale) },
                     { "ClickThrough", s.ClickThrough },
                     { "Minimized", s.Minimized },
                     { "ShowProjectActivity", s.ShowProjectActivity },
@@ -162,6 +164,21 @@ namespace AgUsage.Core
                 if (double.IsNaN(d) || double.IsInfinity(d) || d < int.MinValue || d > int.MaxValue)
                     return fallback;
                 return (int)Math.Round(d);
+            }
+            return fallback;
+        }
+
+        private static float ReadFloat(Dictionary<string, object> dict, string key, float fallback)
+        {
+            object val;
+            if (!dict.TryGetValue(key, out val) || val == null)
+                return fallback;
+            if (val is double)
+            {
+                double d = (double)val;
+                if (double.IsNaN(d) || double.IsInfinity(d))
+                    return fallback;
+                return (float)d;
             }
             return fallback;
         }

@@ -226,7 +226,7 @@ namespace AgUsage.Core
             DateTime lastHourStartUtc = endUtc.AddHours(-1);
             DateTime upperBoundUtc = endUtc.AddMinutes(1);
 
-            var modelsByName = new Dictionary<string, ModelTokenTotals>(StringComparer.Ordinal);
+            var modelsByName = new Dictionary<string, ModelTokenTotals>(StringComparer.OrdinalIgnoreCase);
             var sessions = new HashSet<string>(StringComparer.Ordinal);
 
             for (int i = 0; i < deduped.Count; i++)
@@ -251,19 +251,21 @@ namespace AgUsage.Core
                 if (!string.IsNullOrEmpty(ev.SessionId))
                     sessions.Add(ev.SessionId);
 
-                string modelKey = string.IsNullOrEmpty(ev.Model) ? ModelNames.DefaultModel : ev.Model;
+                string rawModel = string.IsNullOrEmpty(ev.Model) ? ModelNames.DefaultModel : ev.Model;
+                string modelKey = ModelNames.Normalize(rawModel, null);
+                string displayName = ModelNames.UnifiedDisplay(rawModel);
                 ModelTokenTotals totals;
-                if (!modelsByName.TryGetValue(modelKey, out totals))
+                if (!modelsByName.TryGetValue(displayName, out totals))
                 {
                     ModelFamily fam = ModelNames.FamilyOf(modelKey);
                     totals = new ModelTokenTotals
                     {
                         Model = modelKey,
-                        DisplayName = ModelNames.Display(modelKey),
+                        DisplayName = displayName,
                         Family = fam,
                         LastUsedUtc = ev.TimestampUtc,
                     };
-                    modelsByName[modelKey] = totals;
+                    modelsByName[displayName] = totals;
                 }
 
                 totals.InputTokens += ev.InputTokens;

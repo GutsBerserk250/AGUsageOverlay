@@ -32,10 +32,16 @@ namespace AgUsage.Overlay
         private readonly Action _onShowExistingRequested;
         private readonly Timer _tickTimer;
         private readonly Timer _animTimer;
+        private readonly Timer _pendingRenderTimer;
         private readonly Timer _topMostWatchdog;
         private readonly uint _ownPid;
 
+        private const int NumericThrottleMs = 1000;
+
         private UsageState _state = new UsageState();
+        private UsageState _renderedState = new UsageState();
+        private string _lastCriticalSignature = "";
+        private DateTime _lastRenderedStateUtc = DateTime.MinValue;
         private Size _currentSize = new Size(368, 300);
         private Rectangle _headerRect;
         private Rectangle _minimizeRect;
@@ -96,7 +102,7 @@ namespace AgUsage.Overlay
             {
                 if (Visible && _resizing == ResizeEdge.None && !_dragging && !_animTimer.Enabled)
                 {
-                    RenderNow();
+                    RenderNow(commitLatestState: true);
                 }
             };
 
@@ -108,7 +114,18 @@ namespace AgUsage.Overlay
                     _animTimer.Stop();
                     return;
                 }
-                RenderNow();
+                RenderNow(commitLatestState: false);
+            };
+
+            // Coalesces frequent numeric-only updates (~1000 ms max cadence) while keeping
+            // critical state transitions (Running <-> Waiting <-> Completed) immediate.
+            _pendingRenderTimer = new Timer { Interval = NumericThrottleMs };
+            _pendingRenderTimer.Tick += (_, __) =>
+            {
+                _pendingRenderTimer.Stop();
+                if (!Visible || _dragging || _resizing != ResizeEdge.None || IsDisposed)
+                    return;
+                RenderNow(commitLatestState: true);
             };
 
             // Dedicated Z-order watchdog: guarantees overlay stays above all normal/maximized apps
@@ -304,12 +321,81 @@ namespace AgUsage.Overlay
         public void SetState(UsageState state)
         {
             _state = state ?? new UsageState();
+            string criticalSig = BuildCriticalStateSignature(_state);
+            bool criticalChanged = !string.Equals(criticalSig, _lastCriticalSignature, StringComparison.Ordinal);
+            _lastCriticalSignature = criticalSig;
             _dirty = true;
             UpdateAnimTimer();
-            if (Visible && !_dragging && _resizing == ResizeEdge.None)
+
+            if (!Visible || _dragging || _resizing != ResizeEdge.None)
+                return;
+
+            DateTime now = DateTime.UtcNow;
+            double elapsedMs = _lastRenderedStateUtc == DateTime.MinValue
+                ? double.MaxValue
+                : (now - _lastRenderedStateUtc).TotalMilliseconds;
+
+            if (criticalChanged || elapsedMs >= NumericThrottleMs)
             {
-                RenderNow();
+                RenderNow(commitLatestState: true);
             }
+            else
+            {
+                int waitMs = Math.Max(50, (int)Math.Ceiling(NumericThrottleMs - elapsedMs));
+                _pendingRenderTimer.Interval = waitMs;
+                if (!_pendingRenderTimer.Enabled)
+                    _pendingRenderTimer.Start();
+            }
+        }
+
+        private static string BuildCriticalStateSignature(UsageState state)
+        {
+            if (state == null)
+                return "";
+
+            var sb = new StringBuilder(128);
+            sb.Append((int)MinimizedIndicator.ResolveState(state));
+            sb.Append('|');
+            sb.Append(state.Activity != null ? state.Activity.RunningCount : 0);
+            sb.Append('|');
+            sb.Append(state.QuotaRefreshing ? '1' : '0');
+            sb.Append('|');
+            sb.Append(state.Quota != null ? (int)state.Quota.Status : 0);
+            sb.Append('|');
+            if (state.Updates != null && state.Updates.HasAnyNotice)
+            {
+                sb.Append(state.Updates.OverlayUpdateAvailable ? 'U' : 'N');
+                sb.Append(state.Updates.LatestOverlayVersion ?? "");
+            }
+
+            if (state.Activity != null && state.Activity.Projects != null)
+            {
+                int pLimit = Math.Min(4, state.Activity.Projects.Count);
+                for (int i = 0; i < pLimit; i++)
+                {
+                    var p = state.Activity.Projects[i];
+                    if (p == null) continue;
+                    sb.Append(';');
+                    sb.Append(p.SessionId ?? "");
+                    sb.Append(':');
+                    sb.Append((int)p.Status);
+                    if (p.Agents != null)
+                    {
+                        int aLimit = Math.Min(6, p.Agents.Count);
+                        for (int j = 0; j < aLimit; j++)
+                        {
+                            var a = p.Agents[j];
+                            if (a == null) continue;
+                            sb.Append(',');
+                            sb.Append(a.SessionId ?? "");
+                            sb.Append('=');
+                            sb.Append((int)a.Status);
+                        }
+                    }
+                }
+            }
+
+            return sb.ToString();
         }
 
         public void ApplySettings()
@@ -369,6 +455,7 @@ namespace AgUsage.Overlay
 
         public void HideOverlay()
         {
+            _pendingRenderTimer.Stop();
             _animTimer.Stop();
             _tickTimer.Stop();
             _topMostWatchdog.Stop();
@@ -544,14 +631,22 @@ namespace AgUsage.Overlay
             }
         }
 
-        private void RenderNow(Point? explicitLocation = null)
+        private void RenderNow(Point? explicitLocation = null, bool commitLatestState = true)
         {
             if (!IsHandleCreated || IsDisposed) return;
+
+            if (commitLatestState)
+            {
+                _pendingRenderTimer.Stop();
+                _renderedState = _state;
+                _lastRenderedStateUtc = DateTime.UtcNow;
+            }
 
             OverlayRenderResult result = null;
             try
             {
-                result = OverlayRenderer.RenderWithLayout(_state, _settings, DateTime.UtcNow, _dpiScale, _hover);
+                var stateToDraw = _renderedState ?? _state;
+                result = OverlayRenderer.RenderWithLayout(stateToDraw, _settings, DateTime.UtcNow, _dpiScale, _hover);
                 var bmp = result.Bitmap;
                 bool sizeChanged = _currentSize != bmp.Size;
                 _currentSize = bmp.Size;
@@ -560,7 +655,8 @@ namespace AgUsage.Overlay
                 _closeRect = result.CloseRect;
                 _updateBannerRect = result.UpdateBannerRect;
                 _resizeGripRect = result.ResizeGripRect;
-                _dirty = false;
+                if (commitLatestState || ReferenceEquals(_renderedState, _state))
+                    _dirty = false;
 
                 Point pos = explicitLocation ?? Location;
                 if (sizeChanged && !_settings.HasSavedPosition && !explicitLocation.HasValue)
@@ -938,6 +1034,7 @@ namespace AgUsage.Overlay
                 {
                     _timersDisposed = true;
                     DisposeTimerSafe(_topMostWatchdog);
+                    DisposeTimerSafe(_pendingRenderTimer);
                     DisposeTimerSafe(_animTimer);
                     DisposeTimerSafe(_tickTimer);
                 }

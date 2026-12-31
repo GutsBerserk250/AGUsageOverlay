@@ -762,6 +762,7 @@ namespace AgUsage.Core
                 OverlayWidth = s.OverlayWidth,
                 OpacityPercent = s.OpacityPercent,
                 ScalePercent = s.ScalePercent,
+                UiScale = AppSettings.ClampUiScale(s.UiScale),
                 ClickThrough = s.ClickThrough,
                 Minimized = s.Minimized,
                 ShowProjectActivity = s.ShowProjectActivity,
