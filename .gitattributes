@@ -1,0 +1,4 @@
+AGENTS.md text eol=lf
+ESTADO_PROYECTO.md text eol=lf
+docs/cuaderno/*.md text eol=lf
+scripts/*.py text eol=lf
