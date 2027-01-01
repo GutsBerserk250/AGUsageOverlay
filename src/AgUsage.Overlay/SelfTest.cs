@@ -394,7 +394,7 @@ namespace AgUsage.Overlay
             overlayAndAgyState.Updates = new UpdateInfo
             {
                 OverlayUpdateAvailable = true,
-                LatestOverlayVersion = "1.5.0",
+                LatestOverlayVersion = "1.6.0",
                 LocalAgyVersion = "1.5.22",
                 LatestAgyVersion = "1.6.7",
                 AgyUpdateAvailable = true,
@@ -418,7 +418,7 @@ namespace AgUsage.Overlay
                 Compact = settings.Compact,
                 Hotkey = settings.Hotkey,
                 WeekMode = settings.WeekMode,
-                DismissedOverlayUpdateVersion = "v1.5.0"
+                DismissedOverlayUpdateVersion = "v1.6.0"
             };
             using (var bmp = DisposableRender(overlayAndAgyState, dismissedOverlaySettings, nowUtc, out var layout))
             {

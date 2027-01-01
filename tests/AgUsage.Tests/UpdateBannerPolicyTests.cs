@@ -37,7 +37,7 @@ namespace AgUsage.Tests
         public void AppInfo_TestedAgyVersionIsUpdatedAndAppVersionUnchanged()
         {
             Assert.Equal("1.6.7", AppInfo.TestedAgyVersion);
-            Assert.Equal("1.4.1", AppInfo.AppVersion);
+            Assert.Equal("1.5.0", AppInfo.AppVersion);
         }
 
         [Fact]

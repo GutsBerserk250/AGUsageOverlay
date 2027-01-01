@@ -8,7 +8,7 @@ Unicode true
 !define APP_NAME        "AG Usage Overlay"
 !define APP_EXE         "AGUsageOverlay.exe"
 !ifndef APP_VERSION
-!define APP_VERSION     "1.4.1"
+!define APP_VERSION     "1.5.0"
 !endif
 !define APP_PUBLISHER   "AG Usage Overlay"
 !define APP_DESC        "Overlay de uso semanal de Google Antigravity"

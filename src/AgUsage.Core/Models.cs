@@ -150,7 +150,7 @@ namespace AgUsage.Core
 
     public static class AppInfo
     {
-        public const string AppVersion = "1.4.1";
+        public const string AppVersion = "1.5.0";
         public const string TestedAgyVersion = "1.6.7";
         public const string OfficialReleasesUrl = "https://antigravity.google/api/releases.json";
     }
