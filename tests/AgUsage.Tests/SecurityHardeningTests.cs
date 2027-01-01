@@ -289,5 +289,91 @@ namespace AgUsage.Tests
                 }
             }
         }
+
+        [Fact]
+        public void SqliteTempCopyHelper_TryCopySqliteSet_UsesPrefixUnderBaseDirAndCleansUp()
+        {
+            using (var tmp = new TempDir())
+            {
+                string dbPath = Path.Combine(tmp.Path, "sample.db");
+                byte[] payload = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+                File.WriteAllBytes(dbPath, payload);
+
+                string tempDir = null;
+                string copiedDbPath = null;
+                try
+                {
+                    Assert.True(SqliteTempCopyHelper.TryCopySqliteSet(dbPath, "ag-act-", out tempDir, out copiedDbPath));
+                    Assert.False(string.IsNullOrEmpty(tempDir));
+                    Assert.False(string.IsNullOrEmpty(copiedDbPath));
+                    Assert.True(Directory.Exists(tempDir));
+                    Assert.True(File.Exists(copiedDbPath));
+                    Assert.Equal(payload, File.ReadAllBytes(copiedDbPath));
+
+                    string fullBase = Path.GetFullPath(SqliteTempCopyHelper.TempBaseDir)
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar;
+                    string fullTempDir = Path.GetFullPath(tempDir);
+                    StringComparison comparison = Path.DirectorySeparatorChar == '\\'
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+
+                    Assert.StartsWith(fullBase, fullTempDir, comparison);
+                    Assert.StartsWith("ag-act-", Path.GetFileName(fullTempDir), StringComparison.Ordinal);
+                }
+                finally
+                {
+                    SqliteTempCopyHelper.CleanupTempDir(tempDir);
+                }
+
+                Assert.False(Directory.Exists(tempDir));
+            }
+        }
+
+        [Fact]
+        public void SqliteTempCopyHelper_TryCopySqliteSet_RejectsOversizedCombinedSet()
+        {
+            using (var tmp = new TempDir())
+            {
+                string dbPath = Path.Combine(tmp.Path, "oversized.db");
+                File.WriteAllBytes(dbPath, new byte[400]);
+                File.WriteAllBytes(dbPath + "-wal", new byte[400]);
+                File.WriteAllBytes(dbPath + "-shm", new byte[300]);
+
+                string tempDir;
+                string copiedDbPath;
+                bool ok = SqliteTempCopyHelper.TryCopySqliteSet(dbPath, "ag-act-", out tempDir, out copiedDbPath, maxBytes: 1099);
+
+                Assert.False(ok);
+                Assert.Null(tempDir);
+                Assert.Null(copiedDbPath);
+                Assert.False(tempDir != null && Directory.Exists(tempDir));
+            }
+        }
+
+        [Fact]
+        public void SqliteTempCopyHelper_CleanupStaleTempDirs_DeletesOldActAndIgnoresUnrelated()
+        {
+            using (var tmp = new TempDir())
+            {
+                string oldAct = Path.Combine(tmp.Path, "ag-act-old");
+                string freshAct = Path.Combine(tmp.Path, "ag-act-fresh");
+                string unrelatedOld = Path.Combine(tmp.Path, "unrelated-old");
+
+                Directory.CreateDirectory(oldAct);
+                Directory.CreateDirectory(freshAct);
+                Directory.CreateDirectory(unrelatedOld);
+
+                DateTime oldTime = DateTime.UtcNow.AddMinutes(-10);
+                Directory.SetLastWriteTimeUtc(oldAct, oldTime);
+                Directory.SetLastWriteTimeUtc(unrelatedOld, oldTime);
+
+                SqliteTempCopyHelper.CleanupStaleTempDirs(tmp.Path, TimeSpan.FromMinutes(2));
+
+                Assert.False(Directory.Exists(oldAct));
+                Assert.True(Directory.Exists(freshAct));
+                Assert.True(Directory.Exists(unrelatedOld));
+            }
+        }
     }
 }

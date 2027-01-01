@@ -2730,18 +2730,12 @@ namespace AgUsage.Core
                 // Copy db (+ wal if present) to temp dir and read safely
             }
 
-            string tmpDir = Path.Combine(Path.GetTempPath(), "ag-act-" + Guid.NewGuid().ToString("N"));
+            string tmpDir;
+            string dstDb;
+            if (!SqliteTempCopyHelper.TryCopySqliteSet(dbPath, "ag-act-", out tmpDir, out dstDb))
+                return;
             try
             {
-                Directory.CreateDirectory(tmpDir);
-                string dstDb = Path.Combine(tmpDir, Path.GetFileName(dbPath));
-                CopyFileShared(dbPath, dstDb);
-                if (File.Exists(dbPath + "-wal"))
-                    CopyFileShared(dbPath + "-wal", dstDb + "-wal");
-                if (File.Exists(dbPath + "-shm"))
-                {
-                    try { CopyFileShared(dbPath + "-shm", dstDb + "-shm"); } catch { }
-                }
                 using (var conn = NativeSqlite.OpenReadOnly(dstDb))
                 {
                     work(conn);
@@ -2749,16 +2743,7 @@ namespace AgUsage.Core
             }
             finally
             {
-                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
-            }
-        }
-
-        private static void CopyFileShared(string src, string dst)
-        {
-            using (var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var output = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                input.CopyTo(output);
+                SqliteTempCopyHelper.CleanupTempDir(tmpDir);
             }
         }
 
