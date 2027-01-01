@@ -22,6 +22,44 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Resolve and verify version
+        id: version
+        shell: pwsh
+        run: |
+          $csproj = Get-Content src/AgUsage.Overlay/AgUsage.Overlay.csproj -Raw
+          if ($csproj -notmatch '<Version>\s*(\d+\.\d+\.\d+)\s*</Version>') {
+            throw "Invalid or missing <Version> in src/AgUsage.Overlay/AgUsage.Overlay.csproj"
+          }
+          $csprojVer = $Matches[1]
+
+          $models = Get-Content src/AgUsage.Core/Models.cs -Raw
+          if ($models -notmatch 'public\s+const\s+string\s+AppVersion\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "Invalid or missing AppVersion in src/AgUsage.Core/Models.cs"
+          }
+          $modelsVer = $Matches[1]
+
+          if ($csprojVer -ne $modelsVer) {
+            throw "Version mismatch: csproj='$csprojVer' vs Models.cs AppVersion='$modelsVer'"
+          }
+
+          $ref = $env:GITHUB_REF
+          if ($ref -and $ref.StartsWith("refs/tags/v")) {
+            $tag = $ref.Substring("refs/tags/".Length)
+            if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+              throw "Invalid release tag format: '$tag' (expected vX.Y.Z)"
+            }
+            $ver = $Matches[1]
+            if ($ver -ne $csprojVer) {
+              throw "Tag version '$ver' does not match csproj version '$csprojVer'"
+            }
+          } else {
+            $ver = $csprojVer
+            $tag = "v$ver"
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "ver=$ver", "tag=$tag" -Encoding utf8NoBOM
+          Write-Host "Resolved version: $ver (tag: $tag, ref: $ref)"
+
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis -y --no-progress
@@ -35,30 +73,40 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           dotnet build src/AgUsage.Overlay/AgUsage.Overlay.csproj -c Release --nologo
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet build failed with exit code $LASTEXITCODE"
+          }
           Copy-Item src/AgUsage.Overlay/bin/Release/net48/AGUsageOverlay.exe dist/AGUsageOverlay.exe -Force
+          $exeSize = (Get-Item dist/AGUsageOverlay.exe).Length
+          Write-Host "AGUsageOverlay.exe size: $exeSize bytes"
+          if ($exeSize -ge 614400) {
+            throw "Executable size ($exeSize bytes) exceeds limit (< 614400 bytes)"
+          }
 
       - name: Build NSIS installer
         shell: pwsh
+        env:
+          APP_VER: ${{ steps.version.outputs.ver }}
         run: |
+          $ver = $env:APP_VER
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           if (-not (Test-Path $makensis)) {
             $makensis = "makensis"
           }
-          & $makensis /V2 installer/AGUsageOverlay.nsi
+          & $makensis /V2 "/DAPP_VERSION=$ver" installer/AGUsageOverlay.nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
 
       - name: Package ZIP and update_manifest.json
         shell: pwsh
+        env:
+          APP_VER: ${{ steps.version.outputs.ver }}
+          APP_TAG: ${{ steps.version.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          if ($tag -notmatch '^v\d+\.\d+\.\d+') {
-            $nsi = Get-Content installer/AGUsageOverlay.nsi -Raw
-            if ($nsi -match '!define APP_VERSION "([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              $tag = "v0.0.0"
-            }
-          }
-          $ver = $tag.TrimStart('v')
+          $ver = $env:APP_VER
+          $tag = $env:APP_TAG
           $setupPath = "dist/AGUsageOverlay_Setup_$ver.exe"
           $portablePath = "dist/AGUsageOverlay.exe"
           if (-not (Test-Path $setupPath)) {
@@ -70,17 +118,28 @@ jobs:
           $manifest = @{
             version = $ver
             publishedUtc = $publishedUtc
-            installerUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/AGUsageOverlay_Setup_$ver.exe"
+            installerUrl = "https://github.com/$($env:REPO)/releases/download/$tag/AGUsageOverlay_Setup_$ver.exe"
             installerSha256 = $setupSha
             portableSha256 = $portableSha
             releaseNotes = "AG Usage Overlay $tag (compilado y publicado vía GitHub Actions)."
           } | ConvertTo-Json -Depth 3
-          Set-Content -Path dist/update_manifest.json -Value $manifest -Encoding UTF8
+          Set-Content -Path dist/update_manifest.json -Value $manifest -Encoding utf8NoBOM
 
           $zipPath = "dist/AGUsageOverlay_${tag}_Windows.zip"
           Compress-Archive -Path $setupPath, $portablePath, "dist/update_manifest.json" -DestinationPath $zipPath -Force
           Write-Host "Packaged: $zipPath"
           Write-Host "Setup SHA-256: $setupSha"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AGUsageOverlay-${{ steps.version.outputs.tag }}
+          path: |
+            dist/AGUsageOverlay_Setup_*.exe
+            dist/AGUsageOverlay_v*_Windows.zip
+            dist/AGUsageOverlay.exe
+            dist/update_manifest.json
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
