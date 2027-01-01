@@ -166,6 +166,28 @@ namespace AgUsage.Overlay
             // Validate Phase 2.6 layout hitboxes for "Limpiar", individual "×", and section collapse
             ValidateDismissLayoutAndCollapse(demoState, narrowState, waitingState, finishedState, settings, narrowSettings, nowUtc);
 
+            // Render and validate DPI scaling variants (100% / 125% / 150%)
+            try
+            {
+                int w100 = RenderDpiVariantAndValidate(demoState, settings, nowUtc, 1.0f, Path.Combine(outDir, "overlay_dpi100.png"), "dpi100");
+                int w125 = RenderDpiVariantAndValidate(demoState, settings, nowUtc, 1.25f, Path.Combine(outDir, "overlay_dpi125.png"), "dpi125");
+                int w150 = RenderDpiVariantAndValidate(demoState, settings, nowUtc, 1.5f, Path.Combine(outDir, "overlay_dpi150.png"), "dpi150");
+
+                double expected125 = Math.Round(w100 * 1.25);
+                double expected150 = Math.Round(w100 * 1.50);
+                if (Math.Abs(w125 - expected125) > 2)
+                    throw new InvalidOperationException("DPI 125% width mismatch: got " + w125 + ", expected ~" + expected125 + " (base=" + w100 + ").");
+                if (Math.Abs(w150 - expected150) > 2)
+                    throw new InvalidOperationException("DPI 150% width mismatch: got " + w150 + ", expected ~" + expected150 + " (base=" + w100 + ").");
+
+                ValidateLayoutAtDpi(updateState, wideSettings, nowUtc, 1.25f, "update_dpi125");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("SELFTEST ERROR (DPI): " + ex.Message);
+                return 1;
+            }
+
             // Verify all required selftest PNG outputs exist and have valid dimensions
             string[] required =
             {
@@ -173,7 +195,10 @@ namespace AgUsage.Overlay
                 "overlay_compact.png",
                 "overlay_minimized.png",
                 "overlay_narrow.png",
-                "overlay_waiting.png"
+                "overlay_waiting.png",
+                "overlay_dpi100.png",
+                "overlay_dpi125.png",
+                "overlay_dpi150.png"
             };
             for (int i = 0; i < required.Length; i++)
             {
@@ -347,6 +372,72 @@ namespace AgUsage.Overlay
         {
             layout = OverlayRenderer.RenderWithLayout(state, settings, nowUtc, 1f);
             return layout.Bitmap;
+        }
+
+        private static int RenderDpiVariantAndValidate(
+            UsageState state,
+            AppSettings settings,
+            DateTime nowUtc,
+            float dpiScale,
+            string path,
+            string label)
+        {
+            var layout = OverlayRenderer.RenderWithLayout(state, settings, nowUtc, dpiScale);
+            using (var bmp = layout.Bitmap)
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, label);
+                bmp.Save(path, ImageFormat.Png);
+                return bmp.Width;
+            }
+        }
+
+        private static void ValidateLayoutAtDpi(
+            UsageState state,
+            AppSettings settings,
+            DateTime nowUtc,
+            float dpiScale,
+            string label)
+        {
+            var layout = OverlayRenderer.RenderWithLayout(state, settings, nowUtc, dpiScale);
+            using (var bmp = layout.Bitmap)
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, label);
+            }
+        }
+
+        private static void ValidateRenderSurfaceAndHitboxes(OverlayRenderResult layout, Bitmap bmp, string label)
+        {
+            if (bmp == null)
+                throw new InvalidOperationException(label + " returned a null bitmap.");
+            if (bmp.PixelFormat != PixelFormat.Format32bppPArgb)
+                throw new InvalidOperationException(label + " unexpected PixelFormat: " + bmp.PixelFormat);
+            if (Math.Abs(bmp.HorizontalResolution - 96f) > 0.01f || Math.Abs(bmp.VerticalResolution - 96f) > 0.01f)
+                throw new InvalidOperationException(label + " unexpected DPI resolution: " + bmp.HorizontalResolution + "x" + bmp.VerticalResolution);
+
+            EnsureEmptyOrInside(layout.HeaderRect, bmp.Width, bmp.Height, label + ".HeaderRect");
+            EnsureEmptyOrInside(layout.MinimizeRect, bmp.Width, bmp.Height, label + ".MinimizeRect");
+            EnsureEmptyOrInside(layout.CloseRect, bmp.Width, bmp.Height, label + ".CloseRect");
+            EnsureEmptyOrInside(layout.UpdateBannerRect, bmp.Width, bmp.Height, label + ".UpdateBannerRect");
+            EnsureEmptyOrInside(layout.ResizeGripRect, bmp.Width, bmp.Height, label + ".ResizeGripRect");
+            EnsureEmptyOrInside(layout.ClearCompletedRect, bmp.Width, bmp.Height, label + ".ClearCompletedRect");
+
+            if (layout.DismissProjectHits != null)
+            {
+                for (int i = 0; i < layout.DismissProjectHits.Count; i++)
+                {
+                    var hit = layout.DismissProjectHits[i];
+                    if (hit != null)
+                    {
+                        EnsureEmptyOrInside(hit.Rect, bmp.Width, bmp.Height, label + ".DismissProjectHits[" + i + "]");
+                    }
+                }
+            }
+        }
+
+        private static void EnsureEmptyOrInside(Rectangle rect, int width, int height, string name)
+        {
+            if (rect.IsEmpty) return;
+            EnsureRectInside(rect, width, height, name);
         }
 
         private static void EnsureRectInside(Rectangle rect, int width, int height, string name)

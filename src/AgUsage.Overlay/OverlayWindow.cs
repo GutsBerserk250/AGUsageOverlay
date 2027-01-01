@@ -245,7 +245,7 @@ namespace AgUsage.Overlay
                 int newDpi = m.WParam.ToInt32() & 0xFFFF;
                 if (newDpi >= 48 && newDpi <= 480)
                 {
-                    _dpiScale = newDpi / 96f;
+                    _dpiScale = DpiScaleMath.ClampDpiScale(newDpi / 96f);
                     _dirty = true;
                     if (Visible)
                     {
@@ -847,8 +847,9 @@ namespace AgUsage.Overlay
         {
             if (_settings.ClickThrough || _settings.Minimized) return ResizeEdge.None;
 
-            int edge = Math.Max(7, (int)Math.Round(8 * _dpiScale));
-            int corner = Math.Max(15, (int)Math.Round(18 * _dpiScale));
+            float eff = DpiScaleMath.EffectiveScale(_dpiScale, _settings.UiScale);
+            int edge = Math.Max(7, DpiScaleMath.DipToPx(8f, eff));
+            int corner = Math.Max(15, DpiScaleMath.DipToPx(18f, eff));
             int w = _currentSize.Width;
             int h = _currentSize.Height;
 
@@ -1056,14 +1057,16 @@ namespace AgUsage.Overlay
             int signedDx = isLeft ? -dx : dx;
 
             int targetPxW = _resizeStartWidth + signedDx;
-            int minPx = (int)Math.Round(OverlayRenderer.MinLogicalWidth * _dpiScale);
-            int maxPx = (int)Math.Round(OverlayRenderer.MaxLogicalWidth * _dpiScale);
+            float eff = DpiScaleMath.EffectiveScale(_dpiScale, _settings.UiScale);
+            int minPx;
+            int maxPx;
+            DpiScaleMath.ComputeWidthBoundsPx(OverlayRenderer.MinLogicalWidth, OverlayRenderer.MaxLogicalWidth, _dpiScale, _settings.UiScale, out minPx, out maxPx);
             targetPxW = Math.Max(minPx, Math.Min(maxPx, targetPxW));
 
             if (_resizing == ResizeEdge.BottomRight || _resizing == ResizeEdge.BottomLeft)
             {
                 // Corner drag scales font + spacing + width proportionally
-                int pct = (int)Math.Round((targetPxW / (OverlayRenderer.BaseWidth * _dpiScale)) * 100.0);
+                int pct = (int)Math.Round((targetPxW / (OverlayRenderer.BaseWidth * eff)) * 100.0);
                 pct = Math.Max(75, Math.Min(180, pct));
                 _settings.ScalePercent = pct;
                 _settings.OverlayWidth = 0;
@@ -1071,7 +1074,7 @@ namespace AgUsage.Overlay
             else
             {
                 // Side-edge drag adjusts width smoothly while keeping font scale crisp
-                int logicalW = (int)Math.Round(targetPxW / _dpiScale);
+                int logicalW = DpiScaleMath.PxToDip(targetPxW, eff);
                 logicalW = Math.Max(OverlayRenderer.MinLogicalWidth, Math.Min(OverlayRenderer.MaxLogicalWidth, logicalW));
                 _settings.OverlayWidth = logicalW;
             }
@@ -1080,10 +1083,14 @@ namespace AgUsage.Overlay
             if (isLeft)
             {
                 // Predict new width to keep right edge visually anchored
-                int nextW = _settings.OverlayWidth > 0
-                    ? (int)Math.Round(_settings.OverlayWidth * _dpiScale)
-                    : (int)Math.Round(OverlayRenderer.BaseWidth * (_settings.ScalePercent / 100f) * _dpiScale);
-                nextW = Math.Max(minPx, Math.Min(maxPx, nextW));
+                int nextW = DpiScaleMath.ComputeWindowWidthPx(
+                    _settings.OverlayWidth,
+                    OverlayRenderer.BaseWidth,
+                    _settings.ScalePercent,
+                    OverlayRenderer.MinLogicalWidth,
+                    OverlayRenderer.MaxLogicalWidth,
+                    _dpiScale,
+                    _settings.UiScale);
                 explicitPos = new Point(_resizeAnchorRight - nextW, _dragStartLocation.Y);
             }
 

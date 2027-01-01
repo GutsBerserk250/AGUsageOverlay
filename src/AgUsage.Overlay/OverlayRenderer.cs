@@ -111,7 +111,7 @@ namespace AgUsage.Overlay
         {
             if (state == null) state = new UsageState();
             if (settings == null) settings = new AppSettings();
-            if (dpiScale < 0.5f || dpiScale > 4f) dpiScale = 1f;
+            dpiScale = DpiScaleMath.ClampDpiScale(dpiScale);
 
             // Ensure all views (expanded, compact, minimized, narrow) reflect non-dismissed projects.
             List<string> unusedReappeared;
@@ -134,16 +134,21 @@ namespace AgUsage.Overlay
             }
 
             float userScale = Math.Max(75, Math.Min(180, settings.ScalePercent)) / 100f;
-            float uiScale = AppSettings.ClampUiScale(settings.UiScale);
-            float s = userScale * uiScale * dpiScale;
+            float eff = DpiScaleMath.EffectiveScale(dpiScale, settings.UiScale);
+            float s = userScale * eff;
             bool compact = settings.Compact;
 
-            int minPx = (int)Math.Round(MinLogicalWidth * dpiScale * uiScale);
-            int maxPx = (int)Math.Round(MaxLogicalWidth * dpiScale * uiScale);
-            int width = settings.OverlayWidth > 0
-                ? (int)Math.Round(settings.OverlayWidth * dpiScale * uiScale)
-                : (int)Math.Round(BaseWidth * s);
-            width = Math.Max(minPx, Math.Min(maxPx, width));
+            int minPx;
+            int maxPx;
+            DpiScaleMath.ComputeWidthBoundsPx(MinLogicalWidth, MaxLogicalWidth, dpiScale, settings.UiScale, out minPx, out maxPx);
+            int width = Math.Max(minPx, Math.Min(maxPx, DpiScaleMath.ComputeWindowWidthPx(
+                settings.OverlayWidth,
+                BaseWidth,
+                settings.ScalePercent,
+                MinLogicalWidth,
+                MaxLogicalWidth,
+                dpiScale,
+                settings.UiScale)));
 
             if (settings.Minimized)
             {
@@ -156,18 +161,22 @@ namespace AgUsage.Overlay
             // First pass: measure exact height
             int height;
             using (var measureBmp = new Bitmap(1, 1, PixelFormat.Format32bppPArgb))
-            using (var mg = Graphics.FromImage(measureBmp))
             {
-                ConfigureGraphics(mg);
-                using (var fonts = new FontPack(s))
+                measureBmp.SetResolution(96f, 96f);
+                using (var mg = Graphics.FromImage(measureBmp))
                 {
-                    height = LayoutAndPaint(mg, width, 0, s, state, settings, nowUtc, compact, modelRows, fonts, false, hover, hoveredDismissSessionId, hit);
+                    ConfigureGraphics(mg);
+                    using (var fonts = new FontPack(s))
+                    {
+                        height = LayoutAndPaint(mg, width, 0, s, state, settings, nowUtc, compact, modelRows, fonts, false, hover, hoveredDismissSessionId, hit);
+                    }
                 }
             }
 
             int finalHeight = Math.Max(120, height);
             hit = new LayoutHitboxes();
             var bmp = new Bitmap(width, finalHeight, PixelFormat.Format32bppPArgb);
+            bmp.SetResolution(96f, 96f);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
@@ -215,6 +224,7 @@ namespace AgUsage.Overlay
             var hit = new LayoutHitboxes();
 
             var bmp = new Bitmap(width, pillH, PixelFormat.Format32bppPArgb);
+            bmp.SetResolution(96f, 96f);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
@@ -2508,13 +2518,14 @@ namespace AgUsage.Overlay
 
             private static Font Create(float sizePt, FontStyle style)
             {
+                float emSizePx = Math.Max(5.5f, sizePt) * (96f / 72f);
                 try
                 {
-                    return new Font(CachedFontFamily, Math.Max(5.5f, sizePt), style, GraphicsUnit.Point);
+                    return new Font(CachedFontFamily, emSizePx, style, GraphicsUnit.Pixel);
                 }
                 catch
                 {
-                    return new Font(FontFamily.GenericSansSerif, Math.Max(5.5f, sizePt), FontStyle.Regular, GraphicsUnit.Point);
+                    return new Font(FontFamily.GenericSansSerif, emSizePx, FontStyle.Regular, GraphicsUnit.Pixel);
                 }
             }
 
