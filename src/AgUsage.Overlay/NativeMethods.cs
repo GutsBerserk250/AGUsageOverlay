@@ -25,6 +25,13 @@ namespace AgUsage.Overlay
         public const int HTTRANSPARENT = -1;
         public const int WM_DISPLAYCHANGE = 0x007E;
         public const int WM_CAPTURECHANGED = 0x0215;
+        public const int WM_HOTKEY = 0x0312;
+
+        // RegisterHotKey modifiers
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_NOREPEAT = 0x4000;
 
         // Keyboard hook
         public const int WH_KEYBOARD_LL = 13;
@@ -46,6 +53,7 @@ namespace AgUsage.Overlay
         public const int VK_RMENU = 0xA5;
         public const int VK_LWIN = 0x5B;
         public const int VK_RWIN = 0x5C;
+        public const uint VK_T = 0x54;
 
         // Layered window
         public const int ULW_ALPHA = 0x00000002;
@@ -206,6 +214,12 @@ namespace AgUsage.Overlay
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);

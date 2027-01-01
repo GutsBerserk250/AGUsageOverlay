@@ -152,7 +152,8 @@ namespace AgUsage.Overlay
                 isTopMostSuspensionAllowed: IsTopMostSuspensionAllowed,
                 onClearCompletedClicked: ClearCompletedProjects,
                 onDismissProjectClicked: DismissCompletedProject,
-                onDismissUpdateBanner: DismissUpdateBanner);
+                onDismissUpdateBanner: DismissUpdateBanner,
+                onToggleClickThroughRequested: ToggleClickThrough);
 
             _tray = new TrayController(
                 _settings,
@@ -171,7 +172,8 @@ namespace AgUsage.Overlay
                 onSettingsChanged: OnSettingsChanged,
                 onExit: ExitApp,
                 onClearCompleted: ClearCompletedProjects,
-                getCompletedCount: () => ProjectDismissalFilter.CountCompleted(_engine.Current != null ? _engine.Current.Activity : null));
+                getCompletedCount: () => ProjectDismissalFilter.CountCompleted(_engine.Current != null ? _engine.Current.Activity : null),
+                isClickThroughHotkeyRegistered: () => _overlay.IsClickThroughHotkeyRegistered);
 
             _hook = new KeyboardHook(_settings.Hotkey, _settings.SwallowHotkey, OnHotkeyPressed);
             _hook.Install();
@@ -181,6 +183,7 @@ namespace AgUsage.Overlay
 
             // Ensure handle exists so RegisterWindowMessage broadcasts are received even while hidden
             var _ = _overlay.Handle;
+            _tray.RefreshMenuChecks();
 
             _overlay.SetState(_engine.Current);
             _tray.UpdateTooltip(_engine.Current);
@@ -387,6 +390,14 @@ namespace AgUsage.Overlay
                 _overlay.ApplySettings();
                 _tray.RefreshMenuChecks();
             }
+        }
+
+        private void ToggleClickThrough()
+        {
+            if (_exiting || _overlay.IsDisposed) return;
+            _settings.ClickThrough = !_settings.ClickThrough;
+            _overlay.ApplySettings();
+            _tray.RefreshMenuChecks();
         }
 
         private void OnLayoutCommitted()

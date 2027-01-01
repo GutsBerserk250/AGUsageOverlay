@@ -42,7 +42,9 @@ namespace AgUsage.Core
                 s.OpacityPercent = ClampInt(ReadInt(dict, "OpacityPercent", defaults.OpacityPercent), 40, 100);
                 s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 75, 180);
                 s.UiScale = AppSettings.ClampUiScale(ReadFloat(dict, "UiScale", defaults.UiScale));
-                s.ClickThrough = ReadBool(dict, "ClickThrough", defaults.ClickThrough);
+                // Read legacy ClickThrough for backward compatibility, but always start interactive.
+                ReadBool(dict, "ClickThrough", defaults.ClickThrough);
+                s.ClickThrough = false;
                 s.SnapToEdge = ReadBool(dict, "SnapToEdge", defaults.SnapToEdge);
                 s.Minimized = ReadBool(dict, "Minimized", defaults.Minimized);
                 s.ShowProjectActivity = ReadBool(dict, "ShowProjectActivity", defaults.ShowProjectActivity);
@@ -119,7 +121,8 @@ namespace AgUsage.Core
                     { "OpacityPercent", ClampInt(s.OpacityPercent, 40, 100) },
                     { "ScalePercent", ClampInt(s.ScalePercent, 75, 180) },
                     { "UiScale", AppSettings.ClampUiScale(s.UiScale) },
-                    { "ClickThrough", s.ClickThrough },
+                    // Never persist ClickThrough=true so an abrupt shutdown cannot trap the next startup.
+                    { "ClickThrough", false },
                     { "SnapToEdge", s.SnapToEdge },
                     { "Minimized", s.Minimized },
                     { "ShowProjectActivity", s.ShowProjectActivity },

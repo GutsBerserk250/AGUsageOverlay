@@ -29,6 +29,7 @@ namespace AgUsage.Overlay
         private readonly Action _onHideRequested;
         private readonly Action _onUpdateBannerClicked;
         private readonly Action<UpdateBannerKind, string> _onDismissUpdateBanner;
+        private readonly Action _onToggleClickThroughRequested;
         private readonly Action _onClearCompletedClicked;
         private readonly Action<string> _onDismissProjectClicked;
         private readonly Func<bool> _isTopMostSuspensionAllowed;
@@ -41,6 +42,7 @@ namespace AgUsage.Overlay
         private readonly uint _ownPid;
 
         private const int NumericThrottleMs = 1000;
+        private const int ClickThroughHotkeyId = 0x5454;
 
         private UsageState _state = new UsageState();
         private UsageState _renderedState = new UsageState();
@@ -71,8 +73,14 @@ namespace AgUsage.Overlay
         private float _dpiScale = 1f;
         private bool _dirty = true;
         private bool _topMostSuspended;
+        private readonly ClickThroughState _clickThroughState = new ClickThroughState();
+        private bool _clickThroughHotkeyRegistered;
         private bool _sessionEventsWired;
         private bool _timersDisposed;
+
+        public event Action<bool> ClickThroughChanged;
+
+        public bool IsClickThroughHotkeyRegistered => _clickThroughHotkeyRegistered;
 
         public OverlayWindow(
             AppSettings settings,
@@ -86,7 +94,8 @@ namespace AgUsage.Overlay
             Func<bool> isTopMostSuspensionAllowed = null,
             Action onClearCompletedClicked = null,
             Action<string> onDismissProjectClicked = null,
-            Action<UpdateBannerKind, string> onDismissUpdateBanner = null)
+            Action<UpdateBannerKind, string> onDismissUpdateBanner = null,
+            Action onToggleClickThroughRequested = null)
         {
             _settings = settings ?? new AppSettings();
             _showExistingMessage = showExistingMessage;
@@ -97,6 +106,7 @@ namespace AgUsage.Overlay
             _onHideRequested = onHideRequested;
             _onUpdateBannerClicked = onUpdateBannerClicked;
             _onDismissUpdateBanner = onDismissUpdateBanner;
+            _onToggleClickThroughRequested = onToggleClickThroughRequested;
             _onClearCompletedClicked = onClearCompletedClicked;
             _onDismissProjectClicked = onDismissProjectClicked;
             _isTopMostSuspensionAllowed = isTopMostSuspensionAllowed;
@@ -167,10 +177,6 @@ namespace AgUsage.Overlay
                             | NativeMethods.WS_EX_TOOLWINDOW
                             | NativeMethods.WS_EX_TOPMOST
                             | NativeMethods.WS_EX_NOACTIVATE;
-                if (_settings != null && _settings.ClickThrough)
-                {
-                    cp.ExStyle |= NativeMethods.WS_EX_TRANSPARENT;
-                }
                 return cp;
             }
         }
@@ -198,8 +204,16 @@ namespace AgUsage.Overlay
         {
             base.OnHandleCreated(e);
             _dpiScale = NativeMethods.GetDpiScaleForWindow(Handle);
-            ApplyClickThroughStyle(_settings.ClickThrough);
+            _clickThroughState.ResetOnStartup();
+            ApplyClickThroughStyle(_clickThroughState.IsEnabled);
+            RegisterClickThroughHotkey();
             EnsureInitialPosition();
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            UnregisterClickThroughHotkey();
+            base.OnHandleDestroyed(e);
         }
 
         protected override void WndProc(ref Message m)
@@ -240,6 +254,13 @@ namespace AgUsage.Overlay
             if (_showExistingMessage != 0 && m.Msg == _showExistingMessage)
             {
                 try { _onShowExistingRequested?.Invoke(); } catch { }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+
+            if (m.Msg == NativeMethods.WM_HOTKEY && m.WParam.ToInt64() == ClickThroughHotkeyId)
+            {
+                try { _onToggleClickThroughRequested?.Invoke(); } catch { }
                 m.Result = IntPtr.Zero;
                 return;
             }
@@ -683,19 +704,71 @@ namespace AgUsage.Overlay
         private void ApplyClickThroughStyle(bool clickThrough)
         {
             if (!IsHandleCreated) return;
+            if (clickThrough && (_dragging || _resizing != ResizeEdge.None))
+            {
+                CommitOrCancelPointerOp();
+            }
+
             long ex = NativeMethods.GetWindowLongPtr(Handle, NativeMethods.GWL_EXSTYLE).ToInt64();
-            long target = clickThrough
-                ? (ex | NativeMethods.WS_EX_TRANSPARENT)
-                : (ex & ~NativeMethods.WS_EX_TRANSPARENT);
+            long target = ClickThroughPolicy.ApplyTransparentExStyle(ex, clickThrough);
             if (target != ex)
             {
                 NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWL_EXSTYLE, new IntPtr(target));
                 NativeMethods.SetWindowPos(
                     Handle,
-                    IsEffectivelySuspended() ? NativeMethods.HWND_NOTOPMOST : NativeMethods.HWND_TOPMOST,
+                    IntPtr.Zero,
                     0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED | NativeMethods.SWP_NOOWNERZORDER);
+                    NativeMethods.SWP_NOMOVE
+                        | NativeMethods.SWP_NOSIZE
+                        | NativeMethods.SWP_NOZORDER
+                        | NativeMethods.SWP_NOACTIVATE
+                        | NativeMethods.SWP_FRAMECHANGED
+                        | NativeMethods.SWP_NOOWNERZORDER);
+                EnsureTopMost(force: true);
             }
+
+            if (_clickThroughState.Set(clickThrough))
+            {
+                try { ClickThroughChanged?.Invoke(clickThrough); } catch { }
+            }
+        }
+
+        private void RegisterClickThroughHotkey()
+        {
+            if (!IsHandleCreated || IsDisposed)
+            {
+                _clickThroughHotkeyRegistered = false;
+                return;
+            }
+            if (_clickThroughHotkeyRegistered)
+                return;
+
+            try
+            {
+                _clickThroughHotkeyRegistered = NativeMethods.RegisterHotKey(
+                    Handle,
+                    ClickThroughHotkeyId,
+                    NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
+                    NativeMethods.VK_T);
+            }
+            catch
+            {
+                _clickThroughHotkeyRegistered = false;
+            }
+        }
+
+        private void UnregisterClickThroughHotkey()
+        {
+            if (!_clickThroughHotkeyRegistered)
+                return;
+
+            _clickThroughHotkeyRegistered = false;
+            try
+            {
+                if (IsHandleCreated)
+                    NativeMethods.UnregisterHotKey(Handle, ClickThroughHotkeyId);
+            }
+            catch { }
         }
 
         private void EnsureInitialPosition()
@@ -1223,6 +1296,7 @@ namespace AgUsage.Overlay
         {
             if (disposing)
             {
+                UnregisterClickThroughHotkey();
                 if (_sessionEventsWired)
                 {
                     try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }

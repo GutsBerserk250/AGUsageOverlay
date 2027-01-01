@@ -30,6 +30,7 @@ namespace AgUsage.Overlay
         private readonly Action _onExit;
         private readonly Action _onClearCompleted;
         private readonly Func<int> _getCompletedCount;
+        private readonly Func<bool> _isClickThroughHotkeyRegistered;
 
         private ToolStripMenuItem _toggleItem;
         private ToolStripMenuItem _minimizeItem;
@@ -53,6 +54,7 @@ namespace AgUsage.Overlay
         private ToolStripMenuItem _agyPathItem;
 
         private UpdateInfo _latestUpdates = new UpdateInfo();
+        private string _lastTooltipBase = "Antigravity Usage Overlay";
 
         public TrayController(
             AppSettings settings,
@@ -71,7 +73,8 @@ namespace AgUsage.Overlay
             Action onSettingsChanged,
             Action onExit,
             Action onClearCompleted = null,
-            Func<int> getCompletedCount = null)
+            Func<int> getCompletedCount = null,
+            Func<bool> isClickThroughHotkeyRegistered = null)
         {
             _settings = settings ?? new AppSettings();
             _isOverlayVisible = isOverlayVisible;
@@ -90,6 +93,7 @@ namespace AgUsage.Overlay
             _onExit = onExit;
             _onClearCompleted = onClearCompleted;
             _getCompletedCount = getCompletedCount;
+            _isClickThroughHotkeyRegistered = isClickThroughHotkeyRegistered;
 
             _icon = LoadEmbeddedIcon();
             _menu = BuildMenu();
@@ -98,7 +102,7 @@ namespace AgUsage.Overlay
             {
                 Icon = _icon,
                 ContextMenuStrip = _menu,
-                Text = "Antigravity Usage Overlay",
+                Text = ClickThroughPolicy.FormatNotifyIconText(_lastTooltipBase, _settings.ClickThrough),
                 Visible = true
             };
             _notifyIcon.DoubleClick += (_, __) => _onToggleOverlay?.Invoke();
@@ -155,8 +159,14 @@ namespace AgUsage.Overlay
         {
             if (state != null && state.Updates != null)
                 _latestUpdates = state.Updates;
-            string tip = BuildCompactTooltip(state);
-            if (tip.Length > 63) tip = tip.Substring(0, 63);
+            _lastTooltipBase = BuildCompactTooltip(state);
+            ApplyNotifyIconText();
+        }
+
+        private void ApplyNotifyIconText()
+        {
+            if (_notifyIcon == null) return;
+            string tip = ClickThroughPolicy.FormatNotifyIconText(_lastTooltipBase, _settings.ClickThrough);
             try { _notifyIcon.Text = tip; } catch { }
         }
 
@@ -216,8 +226,10 @@ namespace AgUsage.Overlay
             }
 
             _swallowItem.Checked = _settings.SwallowHotkey;
+            _clickThroughItem.Text = ClickThroughPolicy.FormatMenuItemText(IsClickThroughHotkeyRegistered());
             _clickThroughItem.Checked = _settings.ClickThrough;
             _snapToEdgeItem.Checked = _settings.SnapToEdge;
+            ApplyNotifyIconText();
             _breakdownItem.Checked = _settings.ShowTokenBreakdown;
             _compactItem.Checked = _settings.Compact;
             _projectActivityItem.Checked = _settings.ShowProjectActivity;
@@ -420,7 +432,7 @@ namespace AgUsage.Overlay
             WireTopMostDropDown(_scaleMenu);
             menu.Items.Add(_scaleMenu);
 
-            _clickThroughItem = new ToolStripMenuItem("Atravesar clics", null, (_, __) =>
+            _clickThroughItem = new ToolStripMenuItem(ClickThroughPolicy.FormatMenuItemText(IsClickThroughHotkeyRegistered()), null, (_, __) =>
             {
                 _settings.ClickThrough = !_settings.ClickThrough;
                 NotifyChanged();
@@ -596,6 +608,11 @@ namespace AgUsage.Overlay
                 }
             }
             catch { }
+        }
+
+        private bool IsClickThroughHotkeyRegistered()
+        {
+            return _isClickThroughHotkeyRegistered != null && _isClickThroughHotkeyRegistered();
         }
 
         private void NotifyChanged()
