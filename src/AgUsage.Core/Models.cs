@@ -791,6 +791,7 @@ namespace AgUsage.Core
         }
         public bool ClickThrough { get; set; } = false;
         public bool SnapToEdge { get; set; } = true;
+        public bool HoverToPeek { get; set; } = true;
         public bool Minimized { get; set; } = false;
         public bool ShowProjectActivity { get; set; } = true;
         public bool ShowOnStartup { get; set; } = true;

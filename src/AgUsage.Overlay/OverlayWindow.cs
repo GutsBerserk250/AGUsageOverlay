@@ -39,6 +39,7 @@ namespace AgUsage.Overlay
         private readonly Timer _animTimer;
         private readonly Timer _pendingRenderTimer;
         private readonly Timer _topMostWatchdog;
+        private Timer _hoverPeekTimer;
         private readonly uint _ownPid;
 
         private const int NumericThrottleMs = 1000;
@@ -75,6 +76,7 @@ namespace AgUsage.Overlay
         private bool _topMostSuspended;
         private readonly ClickThroughState _clickThroughState = new ClickThroughState();
         private bool _clickThroughHotkeyRegistered;
+        private byte _currentAlpha;
         private bool _sessionEventsWired;
         private bool _timersDisposed;
 
@@ -158,6 +160,10 @@ namespace AgUsage.Overlay
             _topMostWatchdog = new Timer { Interval = 500 };
             _topMostWatchdog.Tick += (_, __) => EnsureTopMost(force: false);
 
+            _currentAlpha = HoverToPeekPolicy.ComputeBaseAlphaByte(_settings.OpacityPercent);
+            _hoverPeekTimer = new Timer { Interval = HoverToPeekPolicy.PollIntervalMs };
+            _hoverPeekTimer.Tick += OnHoverPeekTick;
+
             try
             {
                 SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -212,8 +218,17 @@ namespace AgUsage.Overlay
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
+            DisposeHoverPeekTimer();
             UnregisterClickThroughHotkey();
             base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (_timersDisposed || IsDisposed)
+                return;
+            UpdateHoverPeekTimer(restoreIfStopped: false);
         }
 
         protected override void WndProc(ref Message m)
@@ -510,6 +525,7 @@ namespace AgUsage.Overlay
             {
                 ApplyClickThroughStyle(_settings.ClickThrough);
             }
+            UpdateHoverPeekTimer(restoreIfStopped: false);
             _dirty = true;
             if (Visible)
             {
@@ -557,6 +573,7 @@ namespace AgUsage.Overlay
             _tickTimer.Start();
             UpdateAnimTimer();
             _topMostWatchdog.Start();
+            UpdateHoverPeekTimer(restoreIfStopped: false);
         }
 
         public void HideOverlay()
@@ -565,6 +582,7 @@ namespace AgUsage.Overlay
             _animTimer.Stop();
             _tickTimer.Stop();
             _topMostWatchdog.Stop();
+            StopHoverPeekTimerAndRestore(renderIfChanged: false);
             CancelPointerOps();
             if (Visible)
             {
@@ -729,7 +747,97 @@ namespace AgUsage.Overlay
 
             if (_clickThroughState.Set(clickThrough))
             {
+                UpdateHoverPeekTimer(restoreIfStopped: false);
                 try { ClickThroughChanged?.Invoke(clickThrough); } catch { }
+            }
+        }
+
+        private bool IsHoverToPeekActive()
+        {
+            return !_timersDisposed
+                && !IsDisposed
+                && IsHandleCreated
+                && Visible
+                && _settings.HoverToPeek
+                && _clickThroughState.IsEnabled;
+        }
+
+        private void UpdateHoverPeekTimer(bool restoreIfStopped)
+        {
+            if (_timersDisposed || IsDisposed || _hoverPeekTimer == null)
+                return;
+
+            if (IsHoverToPeekActive())
+            {
+                if (!_hoverPeekTimer.Enabled)
+                    _hoverPeekTimer.Start();
+            }
+            else
+            {
+                StopHoverPeekTimerAndRestore(restoreIfStopped);
+            }
+        }
+
+        private void StopHoverPeekTimerAndRestore(bool renderIfChanged)
+        {
+            if (_hoverPeekTimer != null && !_timersDisposed)
+            {
+                try { _hoverPeekTimer.Stop(); } catch { }
+            }
+
+            byte baseAlpha = HoverToPeekPolicy.ComputeBaseAlphaByte(_settings.OpacityPercent);
+            bool changed = _currentAlpha != baseAlpha;
+            _currentAlpha = baseAlpha;
+
+            if (renderIfChanged && changed && Visible && IsHandleCreated && !IsDisposed)
+            {
+                RenderNow(commitLatestState: false);
+            }
+        }
+
+        private void OnHoverPeekTick(object sender, EventArgs e)
+        {
+            if (_timersDisposed || _hoverPeekTimer == null || IsDisposed || !IsHandleCreated)
+            {
+                StopHoverPeekTimerAndRestore(renderIfChanged: false);
+                return;
+            }
+
+            if (!IsHoverToPeekActive())
+            {
+                StopHoverPeekTimerAndRestore(renderIfChanged: Visible);
+                return;
+            }
+
+            NativeMethods.RECT rect;
+            if (!NativeMethods.GetWindowRect(Handle, out rect))
+                return;
+
+            Point cursor = Cursor.Position;
+            bool isHovering = HoverToPeekPolicy.IsPointInsideRect(
+                cursor.X,
+                cursor.Y,
+                rect.Left,
+                rect.Top,
+                rect.Right,
+                rect.Bottom);
+            byte targetAlpha = HoverToPeekPolicy.ComputeTargetAlphaByte(_settings.OpacityPercent, isHovering, true);
+            byte nextAlpha = HoverToPeekPolicy.StepAlpha(_currentAlpha, targetAlpha);
+            if (nextAlpha != _currentAlpha)
+            {
+                _currentAlpha = nextAlpha;
+                RenderNow(commitLatestState: false);
+            }
+        }
+
+        private void DisposeHoverPeekTimer()
+        {
+            var timer = _hoverPeekTimer;
+            _hoverPeekTimer = null;
+            if (timer != null)
+            {
+                try { timer.Tick -= OnHoverPeekTick; } catch { }
+                DisposeTimerSafe(timer);
             }
         }
 
@@ -831,7 +939,11 @@ namespace AgUsage.Overlay
                 if (Location != pos)
                     Location = pos;
 
-                PushLayeredBitmap(bmp, pos, _settings.OpacityPercent);
+                byte alphaToPush = IsHoverToPeekActive()
+                    ? _currentAlpha
+                    : HoverToPeekPolicy.ComputeBaseAlphaByte(_settings.OpacityPercent);
+                _currentAlpha = alphaToPush;
+                PushLayeredBitmap(bmp, pos, alphaToPush);
                 EnsureTopMost(force: false);
                 UpdateTickTimerInterval();
             }
@@ -842,7 +954,7 @@ namespace AgUsage.Overlay
             }
         }
 
-        private void PushLayeredBitmap(Bitmap bitmap, Point screenLocation, int opacityPercent)
+        private void PushLayeredBitmap(Bitmap bitmap, Point screenLocation, byte alpha)
         {
             if (bitmap.PixelFormat != PixelFormat.Format32bppPArgb)
                 throw new ArgumentException("Layered window bitmap must be Format32bppPArgb.");
@@ -865,9 +977,6 @@ namespace AgUsage.Overlay
                 var size = new NativeMethods.SIZE(bitmap.Width, bitmap.Height);
                 var pointSource = new NativeMethods.POINT(0, 0);
                 var topPos = new NativeMethods.POINT(screenLocation.X, screenLocation.Y);
-
-                int clampedOpacity = Math.Max(40, Math.Min(100, opacityPercent));
-                byte alpha = (byte)Math.Round(clampedOpacity * 255.0 / 100.0);
 
                 var blend = new NativeMethods.BLENDFUNCTION
                 {
@@ -1305,6 +1414,7 @@ namespace AgUsage.Overlay
                 if (!_timersDisposed)
                 {
                     _timersDisposed = true;
+                    DisposeHoverPeekTimer();
                     DisposeTimerSafe(_topMostWatchdog);
                     DisposeTimerSafe(_pendingRenderTimer);
                     DisposeTimerSafe(_animTimer);

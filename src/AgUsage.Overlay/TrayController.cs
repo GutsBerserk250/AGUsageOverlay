@@ -38,6 +38,7 @@ namespace AgUsage.Overlay
         private ToolStripMenuItem _swallowItem;
         private ToolStripMenuItem _clickThroughItem;
         private ToolStripMenuItem _snapToEdgeItem;
+        private ToolStripMenuItem _hoverToPeekItem;
         private ToolStripMenuItem _breakdownItem;
         private ToolStripMenuItem _compactItem;
         private ToolStripMenuItem _projectActivityItem;
@@ -229,6 +230,7 @@ namespace AgUsage.Overlay
             _clickThroughItem.Text = ClickThroughPolicy.FormatMenuItemText(IsClickThroughHotkeyRegistered());
             _clickThroughItem.Checked = _settings.ClickThrough;
             _snapToEdgeItem.Checked = _settings.SnapToEdge;
+            _hoverToPeekItem.Checked = _settings.HoverToPeek;
             ApplyNotifyIconText();
             _breakdownItem.Checked = _settings.ShowTokenBreakdown;
             _compactItem.Checked = _settings.Compact;
@@ -445,6 +447,13 @@ namespace AgUsage.Overlay
                 NotifyChanged();
             });
             menu.Items.Add(_snapToEdgeItem);
+
+            _hoverToPeekItem = new ToolStripMenuItem("Atenuar al pasar el ratón (Hover-to-Peek)", null, (_, __) =>
+            {
+                _settings.HoverToPeek = !_settings.HoverToPeek;
+                NotifyChanged();
+            });
+            menu.Items.Add(_hoverToPeekItem);
 
             _breakdownItem = new ToolStripMenuItem("Mostrar desglose", null, (_, __) =>
             {

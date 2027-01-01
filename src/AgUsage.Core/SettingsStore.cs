@@ -46,6 +46,7 @@ namespace AgUsage.Core
                 ReadBool(dict, "ClickThrough", defaults.ClickThrough);
                 s.ClickThrough = false;
                 s.SnapToEdge = ReadBool(dict, "SnapToEdge", defaults.SnapToEdge);
+                s.HoverToPeek = ReadBool(dict, "HoverToPeek", defaults.HoverToPeek);
                 s.Minimized = ReadBool(dict, "Minimized", defaults.Minimized);
                 s.ShowProjectActivity = ReadBool(dict, "ShowProjectActivity", defaults.ShowProjectActivity);
                 s.ShowOnStartup = ReadBool(dict, "ShowOnStartup", defaults.ShowOnStartup);
@@ -124,6 +125,7 @@ namespace AgUsage.Core
                     // Never persist ClickThrough=true so an abrupt shutdown cannot trap the next startup.
                     { "ClickThrough", false },
                     { "SnapToEdge", s.SnapToEdge },
+                    { "HoverToPeek", s.HoverToPeek },
                     { "Minimized", s.Minimized },
                     { "ShowProjectActivity", s.ShowProjectActivity },
                     { "ShowOnStartup", s.ShowOnStartup },
