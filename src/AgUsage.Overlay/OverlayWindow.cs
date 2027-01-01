@@ -829,29 +829,55 @@ namespace AgUsage.Overlay
 
         private void ClampAndMove(Point desired)
         {
-            Point clamped = ClampToMonitor(desired, _currentSize);
-            Location = clamped;
+            MoveTo(ClampToMonitor(desired, _currentSize));
+        }
+
+        private void MoveTo(Point target)
+        {
+            Location = target;
             if (IsHandleCreated && Visible)
             {
                 NativeMethods.SetWindowPos(
                     Handle,
                     IsEffectivelySuspended() ? NativeMethods.HWND_NOTOPMOST : NativeMethods.HWND_TOPMOST,
-                    clamped.X, clamped.Y, 0, 0,
+                    target.X, target.Y, 0, 0,
                     NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
             }
         }
 
+        private static RectI ToRectI(Rectangle r)
+        {
+            return new RectI(r.Left, r.Top, r.Right, r.Bottom);
+        }
+
+        private static RectI GetPrimaryWorkArea()
+        {
+            var primary = Screen.PrimaryScreen;
+            var wa = primary != null ? primary.WorkingArea : new Rectangle(0, 0, 1920, 1080);
+            return ToRectI(wa);
+        }
+
+        private static RectI[] GetMonitorWorkAreas()
+        {
+            var screens = Screen.AllScreens;
+            if (screens == null || screens.Length == 0)
+                return new[] { GetPrimaryWorkArea() };
+
+            var areas = new RectI[screens.Length];
+            for (int i = 0; i < screens.Length; i++)
+            {
+                areas[i] = screens[i] != null ? ToRectI(screens[i].WorkingArea) : GetPrimaryWorkArea();
+            }
+            return areas;
+        }
+
         private static Point ClampToMonitor(Point pt, Size sz)
         {
-            var center = new Point(pt.X + sz.Width / 2, pt.Y + sz.Height / 2);
-            var screen = Screen.FromPoint(center) ?? Screen.PrimaryScreen;
-            var wa = screen != null ? screen.WorkingArea : new Rectangle(0, 0, 1920, 1080);
-
-            int maxX = Math.Max(wa.Left, wa.Right - sz.Width);
-            int maxY = Math.Max(wa.Top, wa.Bottom - sz.Height);
-            int x = Math.Max(wa.Left, Math.Min(maxX, pt.X));
-            int y = Math.Max(wa.Top, Math.Min(maxY, pt.Y));
-            return new Point(x, y);
+            var primaryWa = GetPrimaryWorkArea();
+            var areas = GetMonitorWorkAreas();
+            var wa = WindowSnapMath.SelectMonitorWorkArea(pt.X, pt.Y, sz.Width, sz.Height, areas, primaryWa);
+            var clamped = WindowSnapMath.ClampToWorkArea(pt.X, pt.Y, sz.Width, sz.Height, wa);
+            return new Point(clamped.X, clamped.Y);
         }
 
         private ResizeEdge HitTestResizeEdge(Point clientPt)
@@ -1063,9 +1089,22 @@ namespace AgUsage.Overlay
             if (_dragging)
             {
                 Point cur = Cursor.Position;
-                int nx = _dragStartLocation.X + (cur.X - _dragStartScreen.X);
-                int ny = _dragStartLocation.Y + (cur.Y - _dragStartScreen.Y);
-                ClampAndMove(new Point(nx, ny));
+                int rawX = _dragStartLocation.X + (cur.X - _dragStartScreen.X);
+                int rawY = _dragStartLocation.Y + (cur.Y - _dragStartScreen.Y);
+                var screen = Screen.FromPoint(cur) ?? Screen.PrimaryScreen;
+                RectI wa = screen != null ? ToRectI(screen.WorkingArea) : GetPrimaryWorkArea();
+                bool snapActive = _settings.SnapToEdge && (Control.ModifierKeys & Keys.Alt) == 0;
+                PointI nextPos = snapActive
+                    ? WindowSnapMath.SnapAndClamp(
+                        rawX,
+                        rawY,
+                        _currentSize.Width,
+                        _currentSize.Height,
+                        wa,
+                        true,
+                        WindowSnapMath.GetSnapThresholdPx(_dpiScale))
+                    : WindowSnapMath.ClampToWorkArea(rawX, rawY, _currentSize.Width, _currentSize.Height, wa);
+                MoveTo(new Point(nextPos.X, nextPos.Y));
                 return;
             }
 

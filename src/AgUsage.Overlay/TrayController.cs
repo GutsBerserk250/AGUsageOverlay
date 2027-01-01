@@ -36,6 +36,7 @@ namespace AgUsage.Overlay
         private ToolStripMenuItem _clearCompletedItem;
         private ToolStripMenuItem _swallowItem;
         private ToolStripMenuItem _clickThroughItem;
+        private ToolStripMenuItem _snapToEdgeItem;
         private ToolStripMenuItem _breakdownItem;
         private ToolStripMenuItem _compactItem;
         private ToolStripMenuItem _projectActivityItem;
@@ -216,6 +217,7 @@ namespace AgUsage.Overlay
 
             _swallowItem.Checked = _settings.SwallowHotkey;
             _clickThroughItem.Checked = _settings.ClickThrough;
+            _snapToEdgeItem.Checked = _settings.SnapToEdge;
             _breakdownItem.Checked = _settings.ShowTokenBreakdown;
             _compactItem.Checked = _settings.Compact;
             _projectActivityItem.Checked = _settings.ShowProjectActivity;
@@ -424,6 +426,13 @@ namespace AgUsage.Overlay
                 NotifyChanged();
             });
             menu.Items.Add(_clickThroughItem);
+
+            _snapToEdgeItem = new ToolStripMenuItem("Ajustar a bordes (Snap)", null, (_, __) =>
+            {
+                _settings.SnapToEdge = !_settings.SnapToEdge;
+                NotifyChanged();
+            });
+            menu.Items.Add(_snapToEdgeItem);
 
             _breakdownItem = new ToolStripMenuItem("Mostrar desglose", null, (_, __) =>
             {

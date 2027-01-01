@@ -5,6 +5,7 @@ using Xunit;
 
 namespace AgUsage.Tests
 {
+    [Collection("SettingsStore")]
     public sealed class UpdateBannerPolicyTests
     {
         [Theory]

@@ -6,6 +6,7 @@ using Xunit;
 
 namespace AgUsage.Tests
 {
+    [Collection("SettingsStore")]
     public class UnitTests
     {
         // ---- Json ----

@@ -43,6 +43,7 @@ namespace AgUsage.Core
                 s.ScalePercent = ClampInt(ReadInt(dict, "ScalePercent", defaults.ScalePercent), 75, 180);
                 s.UiScale = AppSettings.ClampUiScale(ReadFloat(dict, "UiScale", defaults.UiScale));
                 s.ClickThrough = ReadBool(dict, "ClickThrough", defaults.ClickThrough);
+                s.SnapToEdge = ReadBool(dict, "SnapToEdge", defaults.SnapToEdge);
                 s.Minimized = ReadBool(dict, "Minimized", defaults.Minimized);
                 s.ShowProjectActivity = ReadBool(dict, "ShowProjectActivity", defaults.ShowProjectActivity);
                 s.ShowOnStartup = ReadBool(dict, "ShowOnStartup", defaults.ShowOnStartup);
@@ -119,6 +120,7 @@ namespace AgUsage.Core
                     { "ScalePercent", ClampInt(s.ScalePercent, 75, 180) },
                     { "UiScale", AppSettings.ClampUiScale(s.UiScale) },
                     { "ClickThrough", s.ClickThrough },
+                    { "SnapToEdge", s.SnapToEdge },
                     { "Minimized", s.Minimized },
                     { "ShowProjectActivity", s.ShowProjectActivity },
                     { "ShowOnStartup", s.ShowOnStartup },
