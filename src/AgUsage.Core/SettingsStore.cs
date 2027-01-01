@@ -53,6 +53,8 @@ namespace AgUsage.Core
                 s.ShowTokenBreakdown = ReadBool(dict, "ShowTokenBreakdown", defaults.ShowTokenBreakdown);
                 s.Compact = ReadBool(dict, "Compact", defaults.Compact);
                 s.DismissedCompletedProjects = ReadDismissedProjects(dict, DateTime.UtcNow);
+                s.DismissedOverlayUpdateVersion = UpdateBannerPolicy.NormalizeVersion(ReadString(dict, "DismissedOverlayUpdateVersion", defaults.DismissedOverlayUpdateVersion));
+                s.DismissedAgyUpdateVersion = UpdateBannerPolicy.NormalizeVersion(ReadString(dict, "DismissedAgyUpdateVersion", defaults.DismissedAgyUpdateVersion));
 
                 object rootsObj;
                 if (dict.TryGetValue("ExtraHistoryRoots", out rootsObj) && rootsObj is List<object>)
@@ -128,6 +130,8 @@ namespace AgUsage.Core
                     { "ShowTokenBreakdown", s.ShowTokenBreakdown },
                     { "Compact", s.Compact },
                     { "DismissedCompletedProjects", dismissedJson },
+                    { "DismissedOverlayUpdateVersion", UpdateBannerPolicy.NormalizeVersion(s.DismissedOverlayUpdateVersion) },
+                    { "DismissedAgyUpdateVersion", UpdateBannerPolicy.NormalizeVersion(s.DismissedAgyUpdateVersion) },
                 };
 
                 string json = Json.Serialize(dict);

@@ -12,7 +12,7 @@ namespace AgUsage.Tests
         [InlineData("1.0.0", "1.0.0", 0)]
         [InlineData("1.1.0", "1.0.1", 1)]
         [InlineData("1.2.0", "1.10.0", -1)]
-        [InlineData("v1.5.30", "1.5.22", 1)]
+        [InlineData("v1.6.7", "1.5.22", 1)]
         [InlineData("2.0", "1.99.9", 1)]
         public void CompareVersions_HandlesSemVer(string a, string b, int expectedSign)
         {
@@ -26,13 +26,13 @@ namespace AgUsage.Tests
             const string json = @"{
                 ""latest"": {
                     ""hub"": { ""version"": ""2.43.1"", ""date"": ""2026-12-24"" },
-                    ""cli"": { ""version"": ""1.5.30"", ""date"": ""2026-12-12"" },
+                    ""cli"": { ""version"": ""1.6.7"", ""date"": ""2026-12-12"" },
                     ""models"": { ""version"": ""gemini-helium"" }
                 }
             }";
 
             var snap = UpdateManager.ParseOfficialReleasesJson(json);
-            Assert.Equal("1.5.30", snap.CliVersion);
+            Assert.Equal("1.6.7", snap.CliVersion);
             Assert.Equal("2.43.1", snap.AppVersion);
             Assert.Equal("gemini-helium", snap.LatestModel);
         }

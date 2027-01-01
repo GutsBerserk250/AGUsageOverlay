@@ -15,6 +15,7 @@ namespace AgUsage.Overlay
         Minimize,
         Close,
         UpdateBanner,
+        UpdateBannerDismiss,
         ClearCompleted,
         DismissProject,
     }
@@ -32,6 +33,7 @@ namespace AgUsage.Overlay
         public Rectangle MinimizeRect { get; set; }
         public Rectangle CloseRect { get; set; }
         public Rectangle UpdateBannerRect { get; set; }
+        public Rectangle UpdateBannerDismissRect { get; set; }
         public Rectangle ResizeGripRect { get; set; }
         public Rectangle ClearCompletedRect { get; set; }
         public List<DismissProjectHit> DismissProjectHits { get; set; } = new List<DismissProjectHit>();
@@ -194,6 +196,7 @@ namespace AgUsage.Overlay
                 MinimizeRect = hit.MinimizeRect,
                 CloseRect = hit.CloseRect,
                 UpdateBannerRect = hit.UpdateBannerRect,
+                UpdateBannerDismissRect = hit.UpdateBannerDismissRect,
                 ResizeGripRect = hit.ResizeGripRect,
                 ClearCompletedRect = hit.ClearCompletedRect,
                 DismissProjectHits = hit.DismissProjectHits,
@@ -206,6 +209,7 @@ namespace AgUsage.Overlay
             public Rectangle MinimizeRect;
             public Rectangle CloseRect;
             public Rectangle UpdateBannerRect;
+            public Rectangle UpdateBannerDismissRect;
             public Rectangle ResizeGripRect;
             public Rectangle ClearCompletedRect;
             public List<DismissProjectHit> DismissProjectHits = new List<DismissProjectHit>();
@@ -292,6 +296,7 @@ namespace AgUsage.Overlay
                 MinimizeRect = hit.MinimizeRect,
                 CloseRect = hit.CloseRect,
                 UpdateBannerRect = Rectangle.Empty,
+                UpdateBannerDismissRect = Rectangle.Empty,
                 ResizeGripRect = Rectangle.Empty,
                 ClearCompletedRect = Rectangle.Empty,
                 DismissProjectHits = new List<DismissProjectHit>(),
@@ -407,9 +412,9 @@ namespace AgUsage.Overlay
             y += headerH + (compact ? 7f : 9f) * s;
 
             // ===== OPTIONAL UPDATE NOTICE BANNER =====
-            if (state.Updates != null && state.Updates.HasAnyNotice)
+            float bannerH = MeasureAndDrawUpdateBanner(g, padX, y, contentW, s, state.Updates, settings, f, paint, hover, hit);
+            if (bannerH > 0f)
             {
-                float bannerH = MeasureAndDrawUpdateBanner(g, padX, y, contentW, s, state.Updates, f, paint, hover == OverlayHoverTarget.UpdateBanner, hit);
                 y += bannerH + (compact ? 7f : 9f) * s;
             }
 
@@ -735,36 +740,63 @@ namespace AgUsage.Overlay
             float w,
             float s,
             UpdateInfo u,
+            AppSettings settings,
             FontPack f,
             bool paint,
-            bool hovered,
+            OverlayHoverTarget hover,
             LayoutHitboxes hit)
         {
+            var decision = UpdateBannerPolicy.Evaluate(
+                u,
+                AppInfo.AppVersion,
+                settings != null ? settings.DismissedOverlayUpdateVersion : "",
+                settings != null ? settings.DismissedAgyUpdateVersion : "");
+
+            if (!decision.ShouldShow)
+            {
+                if (hit != null)
+                {
+                    hit.UpdateBannerRect = Rectangle.Empty;
+                    hit.UpdateBannerDismissRect = Rectangle.Empty;
+                }
+                return 0f;
+            }
+
             float bh = 22f * s;
             var rect = new RectangleF(x, y, w, bh);
-            hit.UpdateBannerRect = Rectangle.Round(rect);
+            float dismissSize = Math.Min(bh - 4f * s, 16f * s);
+            float dismissPadRight = 4f * s;
+            float dismissGap = 5f * s;
+            float dismissY = y + (bh - dismissSize) / 2f;
+            var dismissRectF = new RectangleF(x + w - dismissPadRight - dismissSize, dismissY, dismissSize, dismissSize);
+
+            if (hit != null)
+            {
+                hit.UpdateBannerRect = Rectangle.Round(rect);
+                hit.UpdateBannerDismissRect = Rectangle.Round(dismissRectF);
+            }
 
             if (!paint) return bh;
 
-            bool isOverlayUpdate = u.OverlayUpdateAvailable;
-            Color accent = isOverlayUpdate ? ColorGemini : BarAmber;
-            string text;
-            if (isOverlayUpdate)
-                text = "↑ Nueva versión v" + u.LatestOverlayVersion + " disponible · clic para actualizar";
-            else if (u.AgyUpdateAvailable)
-                text = "↑ Antigravity CLI v" + u.LatestAgyVersion + " disponible (tienes v" + u.LocalAgyVersion + ")";
-            else
-                text = "Antigravity CLI v" + u.LatestAgyVersion + " detectado · revisa actualizaciones";
+            bool bannerHovered = hover == OverlayHoverTarget.UpdateBanner;
+            bool dismissHovered = hover == OverlayHoverTarget.UpdateBannerDismiss;
+            Color accent = decision.Kind == UpdateBannerKind.Overlay ? ColorGemini : BarAmber;
 
             using (var path = RoundRect(rect, Math.Min(rect.Height / 2f, 5f * s)))
             {
-                using (var bg = new SolidBrush(Color.FromArgb(hovered ? 46 : 28, accent.R, accent.G, accent.B)))
+                using (var bg = new SolidBrush(Color.FromArgb(bannerHovered ? 46 : 28, accent.R, accent.G, accent.B)))
                     g.FillPath(bg, path);
-                using (var pen = new Pen(Color.FromArgb(hovered ? 140 : 88, accent.R, accent.G, accent.B), 1f))
+                using (var pen = new Pen(Color.FromArgb(bannerHovered ? 140 : 88, accent.R, accent.G, accent.B), 1f))
                     g.DrawPath(pen, path);
             }
 
-            var textRect = new RectangleF(x + 8f * s, y, Math.Max(20f, w - 16f * s), bh);
+            // Right-to-left reservation: dismiss '×' button on right, text gets remaining width
+            DrawDismissProjectButton(g, dismissRectF, s, dismissHovered);
+
+            float textLeft = x + 8f * s;
+            float textRight = dismissRectF.X - dismissGap;
+            float textW = Math.Max(12f * s, textRight - textLeft);
+            var textRect = new RectangleF(textLeft, y, textW, bh);
             using (var sf = new StringFormat(StringFormatFlags.NoWrap)
             {
                 Alignment = StringAlignment.Near,
@@ -773,7 +805,7 @@ namespace AgUsage.Overlay
             })
             using (var br = new SolidBrush(Color.FromArgb(240, 241, 245, 249)))
             {
-                g.DrawString(text, f.TinyBold, br, textRect, sf);
+                g.DrawString(decision.Text, f.TinyBold, br, textRect, sf);
             }
 
             return bh;

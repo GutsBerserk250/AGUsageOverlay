@@ -151,7 +151,7 @@ namespace AgUsage.Core
     public static class AppInfo
     {
         public const string AppVersion = "1.4.1";
-        public const string TestedAgyVersion = "1.5.30";
+        public const string TestedAgyVersion = "1.6.7";
         public const string OfficialReleasesUrl = "https://antigravity.google/api/releases.json";
     }
 
@@ -806,5 +806,9 @@ namespace AgUsage.Core
         public bool Compact { get; set; } = false;
         /// <summary>Completed project sessions dismissed by the user (max 50 entries, pruned after 24 h).</summary>
         public Dictionary<string, DismissedProjectEntry> DismissedCompletedProjects { get; set; } = new Dictionary<string, DismissedProjectEntry>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Last dismissed overlay update version (normalized, empty = none).</summary>
+        public string DismissedOverlayUpdateVersion { get; set; } = "";
+        /// <summary>Last dismissed agy CLI update version (normalized, empty = none).</summary>
+        public string DismissedAgyUpdateVersion { get; set; } = "";
     }
 }

@@ -103,7 +103,7 @@ namespace AgUsage.Overlay
                 OverlayUpdateAvailable = true,
                 LatestOverlayVersion = "1.3.0",
                 LocalAgyVersion = "1.5.22",
-                LatestAgyVersion = "1.5.30",
+                LatestAgyVersion = "1.6.7",
                 AgyUpdateAvailable = true,
                 CheckedUtc = nowUtc
             };
@@ -165,6 +165,9 @@ namespace AgUsage.Overlay
 
             // Validate Phase 2.6 layout hitboxes for "Limpiar", individual "×", and section collapse
             ValidateDismissLayoutAndCollapse(demoState, narrowState, waitingState, finishedState, settings, narrowSettings, nowUtc);
+
+            // Validate Lote 4A smart update banner layout, dismiss '×' containment, and dismissal collapse
+            ValidateUpdateBannerLayout(demoState, updateState, settings, wideSettings, narrowSettings, nowUtc);
 
             // Render and validate DPI scaling variants (100% / 125% / 150%)
             try
@@ -368,6 +371,107 @@ namespace AgUsage.Overlay
             }
         }
 
+        private static void ValidateUpdateBannerLayout(
+            UsageState demoState,
+            UsageState updateState,
+            AppSettings settings,
+            AppSettings wideSettings,
+            AppSettings narrowSettings,
+            DateTime nowUtc)
+        {
+            int withAgyBannerHeight;
+            using (var bmp = DisposableRender(updateState, wideSettings, nowUtc, out var layout))
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, "update_agy_actionable");
+                if (layout.UpdateBannerRect.IsEmpty || layout.UpdateBannerDismissRect.IsEmpty)
+                    throw new InvalidOperationException("Actionable agy update must expose UpdateBannerRect and UpdateBannerDismissRect.");
+                if (!layout.UpdateBannerRect.Contains(layout.UpdateBannerDismissRect))
+                    throw new InvalidOperationException("UpdateBannerDismissRect must lie inside UpdateBannerRect.");
+                withAgyBannerHeight = bmp.Height;
+            }
+
+            var overlayAndAgyState = BuildDemoState(nowUtc);
+            overlayAndAgyState.Updates = new UpdateInfo
+            {
+                OverlayUpdateAvailable = true,
+                LatestOverlayVersion = "1.5.0",
+                LocalAgyVersion = "1.5.22",
+                LatestAgyVersion = "1.6.7",
+                AgyUpdateAvailable = true,
+                CheckedUtc = nowUtc
+            };
+            using (var bmp = DisposableRender(overlayAndAgyState, narrowSettings, nowUtc, out var layout))
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, "update_overlay_narrow");
+                if (layout.UpdateBannerRect.IsEmpty || layout.UpdateBannerDismissRect.IsEmpty)
+                    throw new InvalidOperationException("Actionable overlay update must expose UpdateBannerRect and UpdateBannerDismissRect.");
+                if (!layout.UpdateBannerRect.Contains(layout.UpdateBannerDismissRect))
+                    throw new InvalidOperationException("Narrow overlay UpdateBannerDismissRect must lie inside UpdateBannerRect.");
+            }
+
+            var dismissedOverlaySettings = new AppSettings
+            {
+                ScalePercent = settings.ScalePercent,
+                OverlayWidth = wideSettings.OverlayWidth,
+                OpacityPercent = settings.OpacityPercent,
+                ShowTokenBreakdown = settings.ShowTokenBreakdown,
+                Compact = settings.Compact,
+                Hotkey = settings.Hotkey,
+                WeekMode = settings.WeekMode,
+                DismissedOverlayUpdateVersion = "v1.5.0"
+            };
+            using (var bmp = DisposableRender(overlayAndAgyState, dismissedOverlaySettings, nowUtc, out var layout))
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, "update_overlay_dismissed_agy_fallback");
+                if (layout.UpdateBannerRect.IsEmpty || layout.UpdateBannerDismissRect.IsEmpty)
+                    throw new InvalidOperationException("Dismissing overlay update must fall back to actionable agy update banner.");
+                if (!layout.UpdateBannerRect.Contains(layout.UpdateBannerDismissRect))
+                    throw new InvalidOperationException("Fallback agy UpdateBannerDismissRect must lie inside UpdateBannerRect.");
+            }
+
+            var dismissedAgySettings = new AppSettings
+            {
+                ScalePercent = settings.ScalePercent,
+                OverlayWidth = wideSettings.OverlayWidth,
+                OpacityPercent = settings.OpacityPercent,
+                ShowTokenBreakdown = settings.ShowTokenBreakdown,
+                Compact = settings.Compact,
+                Hotkey = settings.Hotkey,
+                WeekMode = settings.WeekMode,
+                DismissedAgyUpdateVersion = "v1.6.7"
+            };
+            using (var bmp = DisposableRender(updateState, dismissedAgySettings, nowUtc, out var layout))
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, "update_agy_dismissed");
+                if (!layout.UpdateBannerRect.IsEmpty || !layout.UpdateBannerDismissRect.IsEmpty)
+                    throw new InvalidOperationException("Dismissed agy update with stale overlay version must hide banner and clear hitboxes.");
+                if (bmp.Height >= withAgyBannerHeight)
+                    throw new InvalidOperationException("Dismissing update banner must collapse vertical space.");
+            }
+
+            using (var bmp = DisposableRender(demoState, settings, nowUtc, out var layout))
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, "update_none");
+                if (!layout.UpdateBannerRect.IsEmpty || !layout.UpdateBannerDismissRect.IsEmpty)
+                    throw new InvalidOperationException("State without updates must leave UpdateBannerRect and UpdateBannerDismissRect empty.");
+            }
+
+            var newerOnlyState = BuildDemoState(nowUtc);
+            newerOnlyState.Updates = new UpdateInfo
+            {
+                LocalAgyVersion = "1.6.8",
+                LatestAgyVersion = "1.6.8",
+                NewerAgyThanTested = true,
+                CheckedUtc = nowUtc
+            };
+            using (var bmp = DisposableRender(newerOnlyState, settings, nowUtc, out var layout))
+            {
+                ValidateRenderSurfaceAndHitboxes(layout, bmp, "update_newer_only");
+                if (!layout.UpdateBannerRect.IsEmpty || !layout.UpdateBannerDismissRect.IsEmpty)
+                    throw new InvalidOperationException("Non-actionable NewerAgyThanTested state must keep banner hidden.");
+            }
+        }
+
         private static Bitmap DisposableRender(UsageState state, AppSettings settings, DateTime nowUtc, out OverlayRenderResult layout)
         {
             layout = OverlayRenderer.RenderWithLayout(state, settings, nowUtc, 1f);
@@ -418,6 +522,9 @@ namespace AgUsage.Overlay
             EnsureEmptyOrInside(layout.MinimizeRect, bmp.Width, bmp.Height, label + ".MinimizeRect");
             EnsureEmptyOrInside(layout.CloseRect, bmp.Width, bmp.Height, label + ".CloseRect");
             EnsureEmptyOrInside(layout.UpdateBannerRect, bmp.Width, bmp.Height, label + ".UpdateBannerRect");
+            EnsureEmptyOrInside(layout.UpdateBannerDismissRect, bmp.Width, bmp.Height, label + ".UpdateBannerDismissRect");
+            if (!layout.UpdateBannerDismissRect.IsEmpty && (layout.UpdateBannerRect.IsEmpty || !layout.UpdateBannerRect.Contains(layout.UpdateBannerDismissRect)))
+                throw new InvalidOperationException(label + ".UpdateBannerDismissRect must be contained inside UpdateBannerRect.");
             EnsureEmptyOrInside(layout.ResizeGripRect, bmp.Width, bmp.Height, label + ".ResizeGripRect");
             EnsureEmptyOrInside(layout.ClearCompletedRect, bmp.Width, bmp.Height, label + ".ClearCompletedRect");
 

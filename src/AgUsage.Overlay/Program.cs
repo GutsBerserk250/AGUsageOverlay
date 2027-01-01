@@ -151,7 +151,8 @@ namespace AgUsage.Overlay
                 onUpdateBannerClicked: OpenUpdateDialog,
                 isTopMostSuspensionAllowed: IsTopMostSuspensionAllowed,
                 onClearCompletedClicked: ClearCompletedProjects,
-                onDismissProjectClicked: DismissCompletedProject);
+                onDismissProjectClicked: DismissCompletedProject,
+                onDismissUpdateBanner: DismissUpdateBanner);
 
             _tray = new TrayController(
                 _settings,
@@ -300,6 +301,30 @@ namespace AgUsage.Overlay
             }
             _overlay.SetStateImmediate(_engine.Current);
             _tray.UpdateTooltip(_engine.Current);
+            _tray.RefreshMenuChecks();
+        }
+
+        private void DismissUpdateBanner(UpdateBannerKind kind, string version)
+        {
+            if (_exiting) return;
+            string normalized = UpdateBannerPolicy.NormalizeVersion(version);
+            if (string.IsNullOrEmpty(normalized)) return;
+
+            if (kind == UpdateBannerKind.Overlay)
+            {
+                _settings.DismissedOverlayUpdateVersion = normalized;
+            }
+            else if (kind == UpdateBannerKind.Agy)
+            {
+                _settings.DismissedAgyUpdateVersion = normalized;
+            }
+            else
+            {
+                return;
+            }
+
+            SettingsStore.Save(_settings);
+            _overlay.SetStateImmediate(_engine.Current);
             _tray.RefreshMenuChecks();
         }
 

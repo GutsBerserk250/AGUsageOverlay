@@ -28,6 +28,7 @@ namespace AgUsage.Overlay
         private readonly Action _onToggleMinimize;
         private readonly Action _onHideRequested;
         private readonly Action _onUpdateBannerClicked;
+        private readonly Action<UpdateBannerKind, string> _onDismissUpdateBanner;
         private readonly Action _onClearCompletedClicked;
         private readonly Action<string> _onDismissProjectClicked;
         private readonly Func<bool> _isTopMostSuspensionAllowed;
@@ -50,6 +51,7 @@ namespace AgUsage.Overlay
         private Rectangle _minimizeRect;
         private Rectangle _closeRect;
         private Rectangle _updateBannerRect;
+        private Rectangle _updateBannerDismissRect;
         private Rectangle _resizeGripRect;
         private Rectangle _clearCompletedRect;
         private List<DismissProjectHit> _dismissProjectHits = new List<DismissProjectHit>();
@@ -83,7 +85,8 @@ namespace AgUsage.Overlay
             Action onUpdateBannerClicked,
             Func<bool> isTopMostSuspensionAllowed = null,
             Action onClearCompletedClicked = null,
-            Action<string> onDismissProjectClicked = null)
+            Action<string> onDismissProjectClicked = null,
+            Action<UpdateBannerKind, string> onDismissUpdateBanner = null)
         {
             _settings = settings ?? new AppSettings();
             _showExistingMessage = showExistingMessage;
@@ -93,6 +96,7 @@ namespace AgUsage.Overlay
             _onToggleMinimize = onToggleMinimize;
             _onHideRequested = onHideRequested;
             _onUpdateBannerClicked = onUpdateBannerClicked;
+            _onDismissUpdateBanner = onDismissUpdateBanner;
             _onClearCompletedClicked = onClearCompletedClicked;
             _onDismissProjectClicked = onDismissProjectClicked;
             _isTopMostSuspensionAllowed = isTopMostSuspensionAllowed;
@@ -332,7 +336,7 @@ namespace AgUsage.Overlay
         public void SetState(UsageState state)
         {
             _state = state ?? new UsageState();
-            string criticalSig = BuildCriticalStateSignature(_state);
+            string criticalSig = BuildCriticalStateSignature(_state, _settings);
             bool criticalChanged = !string.Equals(criticalSig, _lastCriticalSignature, StringComparison.Ordinal);
             _lastCriticalSignature = criticalSig;
             _dirty = true;
@@ -362,7 +366,7 @@ namespace AgUsage.Overlay
         public void SetStateImmediate(UsageState state)
         {
             _state = state ?? new UsageState();
-            _lastCriticalSignature = BuildCriticalStateSignature(_state);
+            _lastCriticalSignature = BuildCriticalStateSignature(_state, _settings);
             _dirty = true;
             UpdateAnimTimer();
 
@@ -421,7 +425,7 @@ namespace AgUsage.Overlay
             return false;
         }
 
-        private static string BuildCriticalStateSignature(UsageState state)
+        private static string BuildCriticalStateSignature(UsageState state, AppSettings settings)
         {
             if (state == null)
                 return "";
@@ -437,10 +441,16 @@ namespace AgUsage.Overlay
             sb.Append('|');
             sb.Append(state.Quota != null ? (int)state.Quota.Status : 0);
             sb.Append('|');
-            if (state.Updates != null && state.Updates.HasAnyNotice)
+            var banner = UpdateBannerPolicy.Evaluate(
+                state.Updates,
+                AppInfo.AppVersion,
+                settings != null ? settings.DismissedOverlayUpdateVersion : "",
+                settings != null ? settings.DismissedAgyUpdateVersion : "");
+            if (banner.ShouldShow)
             {
-                sb.Append(state.Updates.OverlayUpdateAvailable ? 'U' : 'N');
-                sb.Append(state.Updates.LatestOverlayVersion ?? "");
+                sb.Append((int)banner.Kind);
+                sb.Append(':');
+                sb.Append(banner.Version);
             }
 
             if (state.Activity != null && state.Activity.Projects != null)
@@ -730,6 +740,7 @@ namespace AgUsage.Overlay
                 _minimizeRect = result.MinimizeRect;
                 _closeRect = result.CloseRect;
                 _updateBannerRect = result.UpdateBannerRect;
+                _updateBannerDismissRect = result.UpdateBannerDismissRect;
                 _resizeGripRect = result.ResizeGripRect;
                 _clearCompletedRect = result.ClearCompletedRect;
                 _dismissProjectHits = result.DismissProjectHits ?? new List<DismissProjectHit>();
@@ -884,6 +895,8 @@ namespace AgUsage.Overlay
             if (_closeRect.Contains(clientPt)) return OverlayHoverTarget.Close;
             if (!_settings.Minimized)
             {
+                if (!_updateBannerDismissRect.IsEmpty && _updateBannerDismissRect.Contains(clientPt))
+                    return OverlayHoverTarget.UpdateBannerDismiss;
                 if (!_updateBannerRect.IsEmpty && _updateBannerRect.Contains(clientPt))
                     return OverlayHoverTarget.UpdateBanner;
                 if (!_clearCompletedRect.IsEmpty && _clearCompletedRect.Contains(clientPt))
@@ -960,6 +973,21 @@ namespace AgUsage.Overlay
                 _hover = OverlayHoverTarget.None;
                 _hoveredDismissSessionId = null;
                 _onHideRequested?.Invoke();
+                return;
+            }
+            if (ctrl == OverlayHoverTarget.UpdateBannerDismiss)
+            {
+                _hover = OverlayHoverTarget.None;
+                _hoveredDismissSessionId = null;
+                var decision = UpdateBannerPolicy.Evaluate(
+                    (_renderedState ?? _state)?.Updates,
+                    AppInfo.AppVersion,
+                    _settings.DismissedOverlayUpdateVersion,
+                    _settings.DismissedAgyUpdateVersion);
+                if (decision.ShouldShow)
+                {
+                    _onDismissUpdateBanner?.Invoke(decision.Kind, decision.Version);
+                }
                 return;
             }
             if (ctrl == OverlayHoverTarget.UpdateBanner)
