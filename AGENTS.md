@@ -1,6 +1,6 @@
 # AGENTS.md — AG Usage Overlay
 
-Sync: AGUsageOverlay v1.4.1 | agy v1.6.7 | ecosystem v2.1.0/v2.4.0
+Sync: AGUsageOverlay v1.5.0 | agy v1.6.7 | ecosystem v2.1.0/v2.4.0
 
 Instrucciones propias del repositorio `AGUsageOverlay`.
 
@@ -18,8 +18,8 @@ Instrucciones propias del repositorio `AGUsageOverlay`.
 - **Áreas críticas protegidas (cero cambios especulativos):**
   - Blindaje `TopMost`/Z-order (`v1.3.0`).
   - P/Invoke Win32.
-  - `UpdateLayeredWindow` (`TextRenderingHint.AntiAliasGridFit`; prohibido `ClearType`; todo recurso GDI+ en `using`).
-  - Copias SQLite de solo lectura.
+  - `UpdateLayeredWindow` (`TextRenderingHint.AntiAliasGridFit`; prohibido `ClearType` y prohibido `SetLayeredWindowAttributes`; todo recurso GDI+ en `using`).
+  - Copias SQLite de solo lectura (`SqliteTempCopyHelper`).
   - Concurrencia y actualizador en 1 clic.
 
 ## Comandos de validación del repositorio

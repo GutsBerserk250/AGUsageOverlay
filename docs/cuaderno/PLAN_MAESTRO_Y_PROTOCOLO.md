@@ -1,6 +1,6 @@
 # PLAN MAESTRO Y PROTOCOLO — AG Usage Overlay
 
-Sync: AGUsageOverlay v1.4.1 | agy v1.6.7 | ecosystem v2.1.0/v2.4.0
+Sync: AGUsageOverlay v1.5.0 | agy v1.6.7 | ecosystem v2.1.0/v2.4.0
 
 ## 1. Arquitectura del Cuaderno `AG Usage Overlay`
 Las **4 fuentes `.md` canónicas** viven en el repositorio Git como fuente única de verdad (cero duplicados):
@@ -31,26 +31,17 @@ Las **4 fuentes `.md` canónicas** viven en el repositorio Git como fuente únic
   - **Cobertura completa** sin recortar esquinas.
   - **Separación estricta de turnos:** nunca mezclar preguntas de aprendizaje (`¿Lo guardo?`) con permisos de `git push` o despliegues.
 
-## 3. Bloque 2 — Hoja de ruta completa `v1.5.0`
-> **Requisito de arranque:** `v1.5.0` iniciará con **Fase 0 técnica de solo lectura sobre código**.
+## 3. Bloque 2 — `v1.5.0` (Completado y cerrado)
+> **Estado:** Completado y cerrado (**`tag v1.5.0`**, **`commit 27e6f89`**, **`297/297` pruebas**, **`476.0 KB`**, **`0 CRITICAL/HIGH/MEDIUM`**).
 
-1. **Banner inteligente de actualizaciones:**
-   - Subir la referencia `"1.5.30"` a `"1.6.7"`.
-   - Mostrar el banner naranja únicamente ante una actualización accionable (`agy local < oficial` o nueva versión del overlay).
-   - Agregar descarte por versión en 1 clic (`×`) persistido en `settings.json` con retrocompatibilidad.
-2. **Cierre del hallazgo `MEDIUM` preexistente:**
-   - Endurecer `WithReadOnlySqlite` / `CopyFileShared` en `ProjectActivityScanner.cs` (`2718-2762`).
-   - Auditar cualquier otro llamador de copias SQLite/temporales del repo y unificar con los helpers endurecidos de `ConversationDbReader.cs` (`MaxSqliteCopyBytes`, `TempBaseDir`, `CleanupStaleTempDirs`).
-3. **Escalado y nitidez DPI (`net48`):**
-   - Evaluar e implementar DPI awareness limpio para monitores al **100%, 125% y 150%** (incluyendo multimonitor).
-   - Garantizar alineación exacta entre `UpdateLayeredWindow`, fuentes GDI+ y áreas `HitTest`/arrastre sin romper `< 600 KB`.
-4. **Interacción HUD:**
-   - **Click-through** (`WS_EX_TRANSPARENT`) con salidas de escape seguras (atajo global + menú en bandeja + estado reiniciable al abrir la app).
-   - **Snap-to-Edge** respetando multimonitor y barra de tareas.
-   - **Hover-to-Peek** resolviendo explícitamente el conflicto Win32 con `WS_EX_TRANSPARENT` (que deja pasar `WM_MOUSEMOVE`).
-   - **Requisito innegociable:** cero regresiones en la estabilidad `TopMost`/Z-order de `v1.3.0`.
-5. **Fix de GitHub Actions (*Build & Release*):**
-   - Diagnosticar causa raíz y corregir los workflows fallidos de `v1.4.0` y `v1.4.1`.
+1. **Fix de GitHub Actions (*Build & Release*):** fuente única de versión desde `AgUsage.Overlay.csproj`, paridad `.csproj` ↔ `Models.cs` ↔ tag, `AGUsageOverlay.nsi` con `!ifndef APP_VERSION` y `workflow_dispatch` validado en verde (`2afac5a`).
+2. **Cierre del hallazgo `MEDIUM` SQLite:** unificación en `SqliteTempCopyHelper.cs` (`128 MiB`, `TempBaseDir`, anti-`ReparsePoint`, `CleanupStaleTempDirs`, prefijo `ag-act-`) eliminando `CopyFileShared` sin cota (`df8f712`).
+3. **Escalado y nitidez DPI (`net48`):** `DpiScaleMath.cs`, `SetResolution(96f, 96f)` + `GraphicsUnit.Pixel` (cero doble escalado), alineación `uiScale * _dpiScale` y `--selftest` multi-DPI 100%/125%/150% (`9bb7f40`).
+4. **Banner inteligente de actualizaciones:** referencia `agy 1.6.7`, `UpdateBannerPolicy.cs` (prioridad `Overlay > Agy`, semver estricto) y botón `×` con descarte independiente por versión en `settings.json` (`1618b71`).
+5. **Interacción HUD sin regresiones `TopMost`:**
+   - **Snap-to-Edge** multimonitor respetando barra de tareas (`WorkingArea`, bypass `Alt`) (`75c46ef`).
+   - **Click-through** (`WS_EX_TRANSPARENT`) volátil (`false` al arrancar) con `SWP_NOZORDER` y `Ctrl+Alt+T` vía `RegisterHotKey` sin tocar `KeyboardHook.cs` (`80a649b`).
+   - **Hover-to-Peek** vía `UpdateLayeredWindow` (`SourceConstantAlpha`, cero `SetLayeredWindowAttributes`) (`783cf22`).
 
 ## 4. Bloque 3 — `v2.0.0` (evaluación arquitectónica futura)
 A evaluar en un chat **`Arq · v2.0.0`** tras cerrar `v1.5.0`:
